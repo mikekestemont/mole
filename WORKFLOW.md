@@ -85,6 +85,24 @@ percentiles are estimated inside the text-zone box so a black mount does not set
 black point. `--no-stretch` turns it off.
 
 ```bash
+# learned binarization: DocRes on the same stretched grey page, Sauvola as fallback
+mole prep data/samples --binarize docres --binarize-out data/samples-bin
+```
+
+[DocRes](https://github.com/ZZZHANG-jx/DocRes) (Zhang et al., CVPR 2024, MIT) is a
+document-restoration network; mole uses its binarization task. On parchment it removes
+grain, stains, shadows and dark page edges that Sauvola keeps, with strokes intact. On
+pale or heavily stained pages it can lose most of the ink. Sauvola therefore still runs on
+every page: it measures the script module, and its bitmap is kept wherever DocRes retains
+less than 30 % of Sauvola's ink inside the text zone (`--docres-min-ink`). The choice per
+page, with both ink shares, lands in `binarize.csv`.
+
+The weights (`docres.pkl`, 183 MB) are fetched once into `~/.cache/mole/docres/` and checked
+against a fixed SHA-256; `--docres-weights` or `$MOLE_DOCRES_WEIGHTS` points to a local copy.
+Pages run in 1,024 px tiles: a few seconds per page on a GPU or Apple MPS, minutes on CPU.
+On MPS the first page adds a few minutes of kernel compilation.
+
+```bash
 # scale: also resample every page to a constant script module (this corpus's own median)
 mole prep data/samples --binarize sauvola --binarize-out data/samples-bin \
     --normalize-scale profile

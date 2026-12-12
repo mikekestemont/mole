@@ -22,6 +22,14 @@ which is the only way to avoid aliasing bitonal strokes. The Sauvola window is
 scaled along with the page so thresholding sees the same amount of *script* it
 would have at the original resolution.
 
+``method="docres"`` thresholds the same grey page with DocRes instead
+(:mod:`mole.prep.docres`), a learned binarizer that removes parchment grain, stains
+and dark edges that Sauvola keeps. It can also drop most of the ink on pale or
+heavily stained pages, so Sauvola still runs on every page: it measures the script
+module, and its bitmap is kept wherever DocRes retains less than ``docres_min_ink``
+of Sauvola's ink (inside the text zone when one is known). Every page's choice is
+recorded in ``<out_dir>/binarize.csv``.
+
 Implemented with scipy (already a mole dependency) — no scikit-image needed.
 """
 
@@ -34,6 +42,9 @@ import random
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+METHODS = ("sauvola", "docres")
+DOCRES_MIN_INK = 0.3  # keep Sauvola where DocRes retains less than this share of its ink
+BINARIZE_LOG = "binarize.csv"
 QC_MAX_ROWS = 40      # a full-run QC sheet shows at most this many evenly-spaced rows
 
 
@@ -73,9 +84,21 @@ def downscale_max_side(pil_img, max_side: int | None):
     return pil_img.resize(new, Image.LANCZOS)
 
 
+def _prepared_gray(pil_img, stretch: bool, stretch_mask=None):
+    """The uint8 grey page both binarizers threshold (percentile-stretched by default)."""
+    import numpy as np
+
+    from mole.prep.stretch import stretch_gray
+
+    gray = np.asarray(pil_img.convert("L"), dtype=np.uint8)
+    if stretch:
+        gray, _ = stretch_gray(gray, stretch_mask)
+    return gray
+
+
 def binarize_image(pil_img, method: str = "sauvola", window: int = 25, k: float = 0.2,
                    max_side: int | None = None, stretch: bool = True,
-                   stretch_mask=None):
+                   stretch_mask=None, docres=None):
     """Return a black-ink-on-white PIL ``L`` image for ``pil_img``.
 
     If ``max_side`` is set, the image is downscaled (longest side, never upsampled)
@@ -86,18 +109,23 @@ def binarize_image(pil_img, method: str = "sauvola", window: int = 25, k: float 
     get a usable ink/paper gap; already-bitonal pages are skipped. ``stretch_mask``
     is an optional boolean array (text-zone interior) used only to *estimate* the
     percentiles; the linear map is applied to the whole page.
+
+    ``method="docres"`` runs DocRes on the same grey page (``docres``: a loaded
+    :class:`mole.prep.docres.DocResBinarizer`, else one is loaded). This is DocRes
+    alone; the Sauvola fallback lives in :func:`binarize_folder`.
     """
     import numpy as np
     from PIL import Image
 
-    from mole.prep.stretch import stretch_gray
-
-    if method != "sauvola":
-        raise ValueError(f"unknown binarization method {method!r} (only 'sauvola')")
+    if method not in METHODS:
+        raise ValueError(f"unknown binarization method {method!r} (one of {METHODS})")
     pil_img = downscale_max_side(pil_img, max_side)
-    gray = np.asarray(pil_img.convert("L"), dtype=np.uint8)
-    if stretch:
-        gray, _ = stretch_gray(gray, stretch_mask)
+    gray = _prepared_gray(pil_img, stretch, stretch_mask)
+    if method == "docres":
+        if docres is None:
+            from mole.prep.docres import DocResBinarizer
+            docres = DocResBinarizer()
+        return Image.fromarray(docres(gray), mode="L")
     gray_f = gray.astype(np.float32)
     thresh = sauvola_threshold(gray_f, window=window, k=k)
     binary = np.where(gray_f > thresh, 255, 0).astype(np.uint8)  # bg white, ink black
@@ -202,7 +230,9 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
                     window: int = 25, k: float = 0.2, max_side: int | None = None,
                     sample: int | None = None, qc_html: str | Path | None = None,
                     normalize_scale: str = "none", target_module: float | None = None,
-                    scale_sample: int | None = None, stretch: bool = True):
+                    scale_sample: int | None = None, stretch: bool = True,
+                    docres_min_ink: float = DOCRES_MIN_INK,
+                    docres_weights: str | Path | None = None):
     """Binarize every image in ``input_dir`` into ``out_dir`` (same filenames as PNG).
 
     ``max_side`` optionally caps the longest side (downscale-before-threshold, never
@@ -219,6 +249,12 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
     after is recorded in ``<out_dir>/scale.json``, which is both the provenance and
     the evidence that the scales collapsed.
 
+    ``method="docres"`` binarizes the final grey page (after any resampling) with
+    DocRes, keeping the Sauvola bitmap where DocRes retains less than
+    ``docres_min_ink`` of Sauvola's ink; the module is always measured on Sauvola.
+    The per-page choice goes to ``<out_dir>/binarize.csv``. ``docres_weights``
+    overrides where the weights come from (see :mod:`mole.prep.docres`).
+
     Returns the per-image records.
     """
     from mole.data.patches import load_rgb  # robust loader (multi-frame TIFF etc.)
@@ -227,6 +263,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
     from mole.prep.stretch import bbox_mask
     from mole.progress import track
 
+    if method not in METHODS:
+        raise ValueError(f"unknown binarization method {method!r} (one of {METHODS})")
     input_dir, out_dir = Path(input_dir), Path(out_dir)
     files = sorted(p for p in input_dir.iterdir()
                    if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
@@ -251,6 +289,12 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         print(f"[mole] scale: normalizing to a {target:.1f}px script module ({target_source})")
     zpath = find_zones(input_dir)
     zones = load_zones(zpath) if zpath else None
+    docres = None
+    if method == "docres":
+        from mole.prep.docres import DocResBinarizer
+        docres = DocResBinarizer(docres_weights)
+        print(f"[mole] docres: on {docres.device}; Sauvola kept where DocRes retains "
+              f"< {docres_min_ink:.0%} of its ink")
 
     # Only keep the (heavy) orig/binary images for the rows the QC sheet will show:
     # a full 841-row contact sheet is unscrollable, slow to build, and would hold every
@@ -268,8 +312,9 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         capped = downscale_max_side(orig, max_side)
         zone = _scale.zone_for(zones, p.name, capped.size)
         mask = bbox_mask(capped.size[::-1], zone) if stretch else None
-        binary = binarize_image(capped, method=method, window=window, k=k,
+        binary = binarize_image(capped, window=window, k=k,
                                 stretch=stretch, stretch_mask=mask)
+        final_img, final_mask = capped, mask
         rec = {"src": p, "dst": out_dir / f"{p.stem}.png", "orig_size": orig.size,
                "final_size": binary.size, "stretched": bool(stretch)}
         if normalizing:
@@ -282,9 +327,10 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
                 resampled = _scale.resample(capped, factor)
                 rzone = _scale.scaled_zone(zone, factor)
                 rmask = bbox_mask(resampled.size[::-1], rzone) if stretch else None
-                binary = binarize_image(resampled, method=method,
+                binary = binarize_image(resampled,
                                         window=_odd(window * factor), k=k,
                                         stretch=stretch, stretch_mask=rmask)
+                final_img, final_mask = resampled, rmask
                 out_est = _scale.estimate_module(binary, rzone, method=normalize_scale)
             else:
                 factor, out_est = 1.0, est
@@ -293,6 +339,9 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
             manifest.images[rec["dst"].name] = _scale.ScaleEntry(
                 module=est.module, scale=factor, size=binary.size, pitch=est.pitch,
                 confidence=round(est.confidence, 3), module_out=out_est.module)
+        if docres is not None:
+            binary = _docres_or_sauvola(rec, binary, final_img, final_mask, docres,
+                                        stretch=stretch, min_ink=docres_min_ink)
         if not preview:
             binary.save(rec["dst"])
         if qc_html and i in qc_rows:            # retain images only for QC-shown rows
@@ -301,6 +350,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
 
     if not preview:
         _carry_labels(input_dir, out_dir)
+        if docres is not None:
+            _write_binarize_log(out_dir / BINARIZE_LOG, records)
         if normalizing:
             manifest.meta = _scale.scale_meta(
                 target, normalize_scale, target_source,
@@ -316,6 +367,41 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         r.pop("orig", None)
         r.pop("binary", None)
     return records
+
+
+def _docres_or_sauvola(rec: dict, sauvola, page, zone_mask, docres, *, stretch: bool,
+                       min_ink: float):
+    """DocRes's bitmap for ``page``, or the Sauvola one where DocRes lost the ink.
+
+    Ink shares are taken inside the text zone when one is known (mounts and rulers
+    outside it say nothing about the script). The decision is stored in ``rec``.
+    """
+    import numpy as np
+    from PIL import Image
+
+    doc = docres(_prepared_gray(page, stretch, zone_mask))
+    sau = np.asarray(sauvola)
+    region = zone_mask if zone_mask is not None else np.ones(doc.shape, bool)
+    n = max(1, int(region.sum()))
+    ink_s = float(((sau == 0) & region).sum()) / n
+    ink_d = float(((doc == 0) & region).sum()) / n
+    ratio = ink_d / ink_s if ink_s > 0 else 1.0
+    kept = "docres" if ratio >= min_ink else "sauvola"
+    rec.update(binarizer=kept, ink_sauvola=round(ink_s, 4), ink_docres=round(ink_d, 4),
+               ink_ratio=round(ratio, 3))
+    return Image.fromarray(doc, mode="L") if kept == "docres" else sauvola
+
+
+def _write_binarize_log(path: Path, records: list[dict]) -> None:
+    """Which binarizer each page kept, with the ink shares the choice rests on."""
+    import csv
+
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["filename", "binarizer", "ink_sauvola", "ink_docres", "ink_ratio"])
+        for r in records:
+            w.writerow([r["dst"].name, r.get("binarizer", ""), r.get("ink_sauvola", ""),
+                        r.get("ink_docres", ""), r.get("ink_ratio", "")])
 
 
 def _collapse_stats(records: list[dict]) -> dict:
@@ -350,6 +436,15 @@ def _scale_cell(rec: dict) -> str:
             f'×{rec["scale"]:.2f}</span>')
 
 
+def _binarizer_cell(rec: dict) -> str:
+    """Which bitmap a DocRes run kept for this page, and why."""
+    if "binarizer" not in rec:
+        return ""
+    cls = "s" if rec["binarizer"] == "docres" else "d"
+    return (f'<br><span class={cls}>{rec["binarizer"]} · ink {rec["ink_docres"]:.1%} '
+            f'vs Sauvola {rec["ink_sauvola"]:.1%}</span>')
+
+
 def _write_qc(records, out: Path, method: str, window: int, k: float,
               max_side: int | None, preview: bool, total: int | None = None,
               scale_target: float | None = None, scale_stats: dict | None = None,
@@ -361,13 +456,17 @@ def _write_qc(records, out: Path, method: str, window: int, k: float,
         capped = " capped" if (ow, oh) != (fw, fh) else ""
         dims = f'{ow}×{oh} → {fw}×{fh}{capped}' if capped else f'{ow}×{oh}'
         rows.append(
-            f'<tr><td class="n">{r["src"].name}<br><span class=d>{dims}</span>{_scale_cell(r)}</td>'
+            f'<tr><td class="n">{r["src"].name}<br><span class=d>{dims}</span>{_scale_cell(r)}'
+            f'{_binarizer_cell(r)}</td>'
             f'<td><img src="data:image/jpeg;base64,{_thumb_b64(r["orig"])}"></td>'
             f'<td><img src="data:image/jpeg;base64,{_thumb_b64(r["binary"])}"></td>'
             f'<td><img class=detail src="data:image/png;base64,{_detail_b64(_ink_detail_crop(r["binary"]))}"></td></tr>')
     tag = "PREVIEW (nothing written)" if preview else "full run"
     cap = f"max_side={max_side}px" if max_side else "max_side=off (native resolution)"
     cap += " · stretch p2→20/p98→255" if stretch else " · stretch off"
+    if method == "docres":
+        kept = sum(1 for r in records if r.get("binarizer") == "sauvola")
+        cap += f" · Sauvola kept on {kept} of {len(records)} shown (DocRes lost the ink)"
     shown = (f"{len(records)} of {total} images (evenly-spaced sample)"
              if total and total > len(records) else f"{len(records)} images")
     if scale_target:

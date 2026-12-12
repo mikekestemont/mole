@@ -81,7 +81,10 @@ def prep(
     qc: Path = typer.Option(Path("outputs/prep_qc.html"), help="QC contact-sheet HTML path."),
     write_crops: Optional[Path] = typer.Option(None, help="Also materialise cropped images into this folder (opt-in)."),
     from_zones: bool = typer.Option(False, "--from-zones", help="Rebuild QC (+crops) from existing zones.json — no detector, no GPU."),
-    binarize: str = typer.Option("none", help="Binarize images first: 'none' or 'sauvola' (adaptive; for camera photos)."),
+    binarize: str = typer.Option(
+        "none", help="Binarize images first: 'none', 'sauvola' (adaptive; for camera photos) or "
+                     "'docres' (learned; cleaner on stained parchment, Sauvola kept where it "
+                     "loses the ink; fetches 183 MB of weights on first use)."),
     binarize_out: Optional[Path] = typer.Option(None, help="Output dir for binarized images (default: <input_dir>-bin)."),
     sauvola_window: int = typer.Option(25, help="Sauvola local window in px (odd)."),
     sauvola_k: float = typer.Option(0.2, help="Sauvola k — higher = more aggressive/thinner ink."),
@@ -90,6 +93,13 @@ def prep(
         help="Percentile-stretch grayscale before Sauvola (p2→20, p98→255). "
              "On by default; skipped on bitonal pages. When zones.json is present, "
              "percentiles are estimated inside the text zone so mounts do not set the range."),
+    docres_min_ink: float = typer.Option(
+        0.3, "--docres-min-ink",
+        help="With --binarize docres: keep the Sauvola bitmap for pages where DocRes retains "
+             "less than this share of Sauvola's ink (pale or stained pages). 0 = never."),
+    docres_weights: Optional[Path] = typer.Option(
+        None, "--docres-weights",
+        help="Local docres.pkl instead of the cached download (also $MOLE_DOCRES_WEIGHTS)."),
     max_side: int = typer.Option(0, help="Downscale longest side to <= N px before binarizing (0 = off, never upsamples)."),
     normalize_scale: str = typer.Option(
         "none", "--normalize-scale",
@@ -111,6 +121,8 @@ def prep(
 
     With --binarize sauvola, instead binarizes the images (black-on-white) into a
     new folder + a QC sheet; combine with --sample N to preview before committing.
+    --binarize docres uses DocRes on the same grey pages, keeping Sauvola where DocRes
+    loses the ink; the choice per page lands in <out>/binarize.csv.
     Grayscale is percentile-stretched first (p2→20, p98→255; --no-stretch to skip).
     Add --normalize-scale profile to also equalise the script scale across pages;
     the per-page factors land in <out>/scale.json and in the QC sheet.
@@ -122,7 +134,8 @@ def prep(
         recs = binarize_folder(input_dir, out_dir, method=binarize, window=sauvola_window,
                                k=sauvola_k, max_side=max_side or None, sample=sample, qc_html=qc,
                                normalize_scale=normalize_scale,
-                               target_module=target_module or None, stretch=stretch)
+                               target_module=target_module or None, stretch=stretch,
+                               docres_min_ink=docres_min_ink, docres_weights=docres_weights)
         if sample is not None:
             console.print(f"[yellow]preview only ({len(recs)} images) — nothing written; "
                           f"tune --sauvola-window/--sauvola-k, then re-run without --sample[/yellow]")
@@ -132,11 +145,15 @@ def prep(
                 console.print(f"[green]✓ labels.csv carried over (extensions → .png) → {out_dir}/labels.csv[/green]")
             if normalize_scale != "none":
                 console.print(f"[green]✓ scale factors → {out_dir}/scale.json[/green]")
+            if binarize == "docres":
+                kept = sum(1 for r in recs if r.get("binarizer") == "sauvola")
+                console.print(f"[green]✓ DocRes on {len(recs) - kept} pages, Sauvola kept on "
+                              f"{kept} → {out_dir}/binarize.csv[/green]")
         console.print(f"[green]✓ QC sheet → {qc}[/green]")
         return
 
     if normalize_scale != "none":
-        console.print("[red]--normalize-scale needs --binarize sauvola: the module is measured "
+        console.print("[red]--normalize-scale needs --binarize sauvola or docres: the module is measured "
                       "on the binarization and the resampled pages are what gets written.[/red]")
         raise typer.Exit(code=1)
 
