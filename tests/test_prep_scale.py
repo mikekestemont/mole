@@ -240,3 +240,63 @@ def test_measure_corpus_needs_images(tmp_path):
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError):
         S.measure_corpus(tmp_path / "empty", progress=False)
+
+
+# ---------------------------------------------------------------- line body (after Raven)
+def _lined_page(body=14, pitch=40, n_lines=9, width=900, slope=0.0, seed=0):
+    """Synthetic page: text lines with an x-height band of ``body`` px plus sparse
+    ascenders, optionally slanted by ``slope`` (px per px)."""
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(seed)
+    h = pitch * (n_lines + 2)
+    a = np.full((h, width), 255, np.uint8)
+    for k in range(n_lines):
+        top = pitch * (k + 1)
+        for x in range(20, width - 20):
+            if (x // 9) % 4 == 3:
+                continue                                   # word gaps
+            y0 = int(round(top + slope * x))
+            if rng.random() < 0.55:
+                a[y0:y0 + body, x] = 0                     # the line body
+            if x % 37 < 3:
+                a[y0 - body // 2:y0, x] = 0                # an ascender
+    return Image.fromarray(a)
+
+
+def test_lines_measures_the_body_height():
+    from mole.prep.scale import estimate_module
+
+    est = estimate_module(_lined_page(body=14), method="lines")
+    assert est.method == "lines" and est.module is not None
+    assert 12 <= est.module <= 16
+
+
+def test_lines_survives_slanted_lines_better_than_the_fold():
+    from mole.prep.scale import estimate_module
+
+    flat = estimate_module(_lined_page(body=14), method="lines").module
+    slanted = estimate_module(_lined_page(body=14, slope=0.02), method="lines").module
+    folded = estimate_module(_lined_page(body=14, slope=0.02), method="profile").module
+    folded_flat = estimate_module(_lined_page(body=14), method="profile").module
+    assert abs(slanted / flat - 1) < 0.15
+    assert abs(slanted / flat - 1) < abs(folded / folded_flat - 1)
+
+
+def test_lines_is_equivariant_under_resampling():
+    from mole.prep.scale import estimate_module, resample
+
+    page = _lined_page(body=14)
+    base = estimate_module(page, method="lines").module
+    for f in (0.6, 1.7):
+        v = estimate_module(resample(page, f, rethreshold=True), method="lines").module
+        assert abs(v / (base * f) - 1) < 0.1
+
+
+def test_lines_leaves_a_blank_page_unmeasured():
+    from PIL import Image
+
+    from mole.prep.scale import estimate_module
+
+    assert estimate_module(Image.new("L", (400, 300), 255), method="lines").module is None

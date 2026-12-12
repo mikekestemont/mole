@@ -105,7 +105,9 @@ def prep(
         "none", "--normalize-scale",
         help="Resample every page to a constant SCRIPT scale after binarizing: 'none' "
              "(default), 'profile' (folded row-profile band height — the reliable one) "
-             "or 'word' (word-blob heights; kept for ablation, far noisier). Needed for "
+             "'lines' (per-line ink-band height at half maximum, measured in narrow strips: "
+             "Tim Raven's line body; robust to slanted lines; its own unit, ~0.6 x the "
+             "profile module) or 'word' (word-blob heights; kept for ablation, far noisier). Needed for "
              "cross-material retrieval: --max-side normalizes page size, not script size."),
     target_module: float = typer.Option(
         0.0, "--target-module",

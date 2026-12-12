@@ -48,6 +48,23 @@ kept as an opt-in for material where periodicity does not exist (a few lines of
 large display script), not as a fallback — an unreliable factor is worse than
 none, so a page that cannot be measured is simply left alone.
 
+``lines`` measures each text line separately, after Tim Raven's line-body measure
+(Raven et al., "Robust Writer Retrieval Beyond the Page", in preparation): the
+**length-weighted median full width at half maximum of the text lines**. The page
+is cut into vertical strips a few line pitches wide, so a skewed or curving line
+is nearly straight within each strip; in every strip each line's ink band is
+measured at half its peak, and the strip-line segments are pooled with their ink
+as weight. Where ``profile`` averages the whole page onto one line first (and a
+slanted line therefore smears the average), ``lines`` never mixes two lines or
+two parts of a page. On 24 resampled comital pages its equivariance error was
+0.4 % (median; 90th percentile 2.0 %) against 1.0 % (4.7 %) for ``profile``.
+Strips only approximate Tim's detected, straightened lines, so the values run
+about 10 % above his (comital package pages: 26 px against his 23 px); auto
+targets are unaffected, an absolute target taken from his work should allow for
+it. Its unit is the *line body* (roughly the x-height band at
+half maximum, about 0.55 times the ``profile`` module on charters), so targets
+are not interchangeable between the two methods.
+
 Everything here is numpy + ``scipy.ndimage`` (both already core dependencies).
 """
 
@@ -60,7 +77,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 SCALE_FILENAME = "scale.json"
-METHODS = ("profile", "word")
+METHODS = ("profile", "word", "lines")
 
 # --- profile estimator -------------------------------------------------------
 MIN_PITCH = 8               # px: a line pitch below this is noise, not writing
@@ -74,6 +91,13 @@ FOLD_SMOOTH = 0.02          # folded profile smoothing, as a FRACTION of the per
 PROFILE_SMOOTH = 1.0        # px: pre-smoothing for the pitch search only (kills row speckle)
 BAND_QUANTILE = 0.5         # share of a line's ink whose span defines the band width
 MIN_CONFIDENCE = 0.15       # min(autocorr peak, fold contrast) below this = unmeasurable
+
+# --- line-body estimator (after Raven; see module docstring) ----------------
+STRIP_PITCHES = 2.0         # strip width in line pitches: lines are ~straight within one
+LINE_SMOOTH = 0.04          # strip-profile smoothing, as a fraction of the pitch
+LINE_MIN_PEAK = 0.2         # a line's peak must reach this share of the strip's tallest
+LINE_MAX_HALF = 0.75        # a half-maximum crossing further than this x pitch = merged lines
+MIN_LINE_SEGMENTS = 6       # fewer measured strip-lines than this = unmeasurable
 
 # --- word-blob estimator (opt-in; see module docstring) ----------------------
 PASS1_KERNEL = 8            # px: bootstrap horizontal smoothing, before any scale is known
@@ -330,6 +354,8 @@ def estimate_module(img, zone: Sequence[int] | None = None, *, method: str = "pr
         return _estimate_word(mask)
     profile = _row_profile(mask)
     pitch, strength = _line_pitch(profile)
+    if method == "lines":
+        return _estimate_lines(mask, pitch, strength, min_confidence)
     if pitch is None:
         return ModuleEstimate(None, None, strength, "profile")
     width, contrast = _band_width(_fold(profile, pitch), pitch)
@@ -337,6 +363,70 @@ def estimate_module(img, zone: Sequence[int] | None = None, *, method: str = "pr
     if width is None or width <= 0 or confidence < min_confidence:
         return ModuleEstimate(None, pitch, confidence, "profile")
     return ModuleEstimate(float(width), float(pitch), float(confidence), "profile")
+
+
+def _half_max_width(p, peak: int, limit: float) -> float | None:
+    """Width of the band around ``peak`` where ``p`` stays above half the peak (px).
+
+    Crossings are interpolated linearly between rows; a crossing further than
+    ``limit`` from the peak means the band runs into its neighbour (touching or
+    merged lines), and the segment is not measured.
+    """
+    half = p[peak] / 2.0
+    edges = []
+    for step in (-1, 1):
+        i = peak
+        while 0 <= i + step < p.size and p[i + step] > half:
+            i += step
+            if abs(i - peak) > limit:
+                return None
+        j = i + step
+        if not 0 <= j < p.size:
+            return None                       # band runs off the zone: cut, not measurable
+        edges.append(i + step * (p[i] - half) / max(p[i] - p[j], 1e-9))
+    return float(edges[1] - edges[0])
+
+
+def _estimate_lines(mask, pitch, strength: float, min_confidence: float) -> ModuleEstimate:
+    """Line body (px): ink-weighted median half-maximum width of the strip-lines."""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.signal import find_peaks
+
+    if pitch is None:
+        return ModuleEstimate(None, None, strength, "lines")
+    h, w = mask.shape
+    width = max(MIN_PITCH, int(round(STRIP_PITCHES * pitch)))
+    starts = list(range(0, max(1, w - width // 2), width)) or [0]
+    widths, weights, measured = [], [], 0
+    for x0 in starts:
+        x1 = w if x0 == starts[-1] else x0 + width
+        raw = mask[:, x0:x1].sum(axis=1).astype("float64")
+        if raw.max(initial=0.0) <= 0:
+            continue
+        p = gaussian_filter1d(raw, max(0.5, LINE_SMOOTH * pitch))
+        peaks, _ = find_peaks(p, distance=max(1.0, 0.5 * pitch),
+                              prominence=LINE_MIN_PEAK * float(p.max()))
+        got = 0
+        for pk in peaks:
+            fw = _half_max_width(p, int(pk), LINE_MAX_HALF * pitch)
+            if fw is None or fw < 1.0:
+                continue
+            lo, hi = int(max(0, pk - fw)), int(min(h, pk + fw + 1))
+            widths.append(fw)
+            weights.append(float(raw[lo:hi].sum()))
+            got += 1
+        measured += got > 0
+    if len(widths) < MIN_LINE_SEGMENTS:
+        return ModuleEstimate(None, pitch, 0.0, "lines")
+    order = np.argsort(widths)
+    wts = np.asarray(weights)[order]
+    cum = np.cumsum(wts) / wts.sum()
+    body = float(np.asarray(widths)[order][int(np.searchsorted(cum, 0.5))])
+    confidence = min(strength, measured / max(1, len(starts)))
+    if confidence < min_confidence:
+        return ModuleEstimate(None, pitch, confidence, "lines")
+    return ModuleEstimate(body, float(pitch), float(confidence), "lines")
 
 
 def script_module(img, zone: Sequence[int] | None = None, **kwargs) -> float | None:
