@@ -29,6 +29,10 @@ app.add_typer(models_app, name="models")
 sup_app = typer.Typer(help="Supervised metric learning (masked-SupCon head).",
                       no_args_is_help=True)
 app.add_typer(sup_app, name="sup")
+xvlad_app = typer.Typer(help="X-VLAD (Raven et al., ICDAR 2026): a learned 256-d page "
+                             "vector, no codebook. Training needs writer labels.",
+                        no_args_is_help=True)
+app.add_typer(xvlad_app, name="xvlad")
 
 console = Console()
 
@@ -855,6 +859,64 @@ def cross(
         image_url=image_url, images=images, center=center,
         min_confidence=min_confidence, seed=seed)
     console.print(f"[green]✓ cross-archive sheet → {path}[/green]\n  {summary}")
+
+
+# -------------------------------------------------------------------- xvlad
+@xvlad_app.command("train")
+def xvlad_train(
+    data: list[str] = typer.Argument(
+        ..., help="Labelled folders: FOLDER, FOLDER=labels.csv or NAME:FOLDER=labels.csv."),
+    out: Path = typer.Option(..., "--out", help="Checkpoint to write (.pt)."),
+    kind: str = typer.Option(
+        "resnet18", help="resnet18 (the paper's encoder) | tokens (mole variant: only the "
+                         "aggregator is trained, on a frozen ViT's patch tokens)."),
+    pretrained: Optional[Path] = typer.Option(
+        None, help="ImageNet ResNet-18 state dict (kind=resnet18)."),
+    backbone: Optional[Path] = typer.Option(
+        None, help="Frozen ViT checkpoint (kind=tokens)."),
+    module: float = typer.Option(
+        20.0, help="Script line-body height pages are resampled to, so a 32 px patch spans "
+                   "the same amount of writing everywhere. 0 = native resolution."),
+    steps: int = typer.Option(3000, help="Optimizer steps."),
+    writers_per_batch: int = typer.Option(4, help="Writers per batch (4 samples each)."),
+    set_size: int = typer.Option(64, help="Patches or tokens per sample."),
+    lr: float = typer.Option(5e-4, help="Peak learning rate."),
+    per_page: int = typer.Option(512, help="Patches or tokens kept per training page."),
+    intra_norm: str = typer.Option(
+        "global", help="global (the authors' released code) | head (the paper's text)."),
+    workers: int = typer.Option(4, help="CPU processes for patch extraction."),
+    seed: int = typer.Option(0, help="Seed (also picks the validation writers)."),
+    device: Optional[str] = typer.Option(None, help="cuda | mps | cpu (default: auto)."),
+) -> None:
+    """Train an X-VLAD model from labels.csv files (>= 2 pages per writer)."""
+    from mole.xvlad.run import train
+    from mole.xvlad.train import TrainConfig
+
+    cfg = TrainConfig(steps=steps, writers_per_batch=writers_per_batch, set_size=set_size,
+                      lr=lr, warmup=max(1, steps // 10), val_every=max(1, steps // 12),
+                      seed=seed)
+    train(data, out, kind=kind, pretrained=pretrained, backbone=backbone,
+          module=module or None, per_page=per_page, intra_norm=intra_norm, cfg=cfg,
+          device=device, workers=workers, log=console.print)
+
+
+@xvlad_app.command("embed")
+def xvlad_embed(
+    checkpoint: Path = typer.Argument(..., help="Checkpoint from `mole xvlad train`."),
+    input_dir: Path = typer.Argument(..., help="Folder of binarised page images."),
+    output: Path = typer.Argument(..., help="Output .npy (sidecar written beside it)."),
+    max_items: int = typer.Option(2048, help="Ink patches sampled per page (kind=resnet18)."),
+    backbone: Optional[Path] = typer.Option(
+        None, help="Frozen ViT checkpoint, if it moved (kind=tokens)."),
+    workers: int = typer.Option(4, help="CPU processes for patch extraction."),
+    device: Optional[str] = typer.Option(None, help="cuda | mps | cpu (default: auto)."),
+) -> None:
+    """One 256-d vector per page; reads nothing but the page and the model."""
+    from mole.xvlad.run import embed_folder
+
+    matrix = embed_folder(checkpoint, input_dir, output, max_items=max_items,
+                          device=device, backbone=backbone, workers=workers)
+    console.print(f"[green]✓ {matrix.shape} → {output}[/green]")
 
 
 # ---------------------------------------------------------------------- sup
