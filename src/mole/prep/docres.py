@@ -356,6 +356,9 @@ class DocResBinarizer:
 
     def __init__(self, weights: str | Path | None = None, device=None, *,
                  tile: int = DEFAULT_TILE, overlap: int = DEFAULT_OVERLAP):
+        # A tile needs most of an 11 GB card; without this, fragmentation tips it over.
+        # Read when CUDA starts, so it has to be set before the first model is loaded.
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         self.model, self.device = load_model(weights, device)
         self.tile, self.overlap = tile, overlap
 

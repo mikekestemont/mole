@@ -168,6 +168,14 @@ def line_body(ink, lines: Sequence[LineTrace]) -> tuple[float | None, float]:
     return body, len(widths) / tried
 
 
+def _release_cuda() -> None:
+    """Hand cached GPU memory back: DocRes, next in line, needs nearly all of an 11 GB card."""
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 class LineFinder:
     """Traces the text lines of a page with the fine-tuned Manicule model."""
 
@@ -190,10 +198,11 @@ class LineFinder:
     def __call__(self, page) -> list[LineTrace]:
         r = self.model.predict(page.convert("RGB"), conf=self.conf, imgsz=640,
                                verbose=False, device=self.device)[0]
-        if r.masks is None:
+        masks = None if r.masks is None else r.masks.data.cpu().numpy() > 0.5
+        _release_cuda()
+        if masks is None:
             return []
         w, h = page.size
-        masks = r.masks.data.cpu().numpy() > 0.5
         mh, mw = masks.shape[1:]
         gain = min(mh / h, mw / w)              # page -> letterboxed mask pixels
         left, top = (mw - w * gain) / 2, (mh - h * gain) / 2
