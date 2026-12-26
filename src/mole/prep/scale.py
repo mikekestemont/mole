@@ -16,7 +16,23 @@ that makes the **script module** (px per glyph) constant everywhere::
 
 Measuring the module — what was tried
 -------------------------------------
-``profile`` (default) reads the module off the **phase-folded row-ink profile**:
+``straight`` (default) finds the text lines with Manicule, straightens each one and
+takes the **length-weighted median full width at half maximum** of their ink: Tim
+Raven's line-body measure (Raven et al., "Robust Writer Retrieval Beyond the Page",
+in preparation) on lines found by Manicule; :mod:`mole.prep.lines` has the steps.
+On three charter collections it gave the best writer retrieval of the methods here,
+together with ``lines`` (mAP, one encoder, only the page scaling differing)::
+
+    collection   straight   lines   profile   word
+    comital         0.771   0.768     0.727  0.392
+    utrecht         0.693   0.681     0.611      -
+    antwerp         0.852   0.854     0.813      -
+
+The two differ by no more than chance on comital and Antwerp and barely more on
+Utrecht; ``profile`` is clearly behind everywhere. It needs the ``mole[detect]`` extra
+and the Manicule weights; ``lines`` measures nearly the same thing without them.
+
+``profile`` (the default until December 2026) reads the module off the **phase-folded row-ink profile**:
 
 1. line **pitch** = the first strong peak of the row profile's autocorrelation;
 2. fold the profile at that period — averaging every text line in the page onto
@@ -61,9 +77,11 @@ two parts of a page. On 24 resampled comital pages its equivariance error was
 Strips only approximate Tim's detected, straightened lines, so the values run
 about 10 % above his (comital package pages: 26 px against his 23 px); auto
 targets are unaffected, an absolute target taken from his work should allow for
-it. Its unit is the *line body* (roughly the x-height band at
+it. Its unit, like that of ``straight``, is the *line body* (roughly the x-height band at
 half maximum, about 0.55 times the ``profile`` module on charters), so targets
-are not interchangeable between the two methods.
+are not interchangeable with ``profile``, and only roughly between these two
+(``lines`` reads about 8 % higher). A target therefore always travels with the
+method it was measured with (``scale.json``, the codebook's sidecar).
 
 Everything here is numpy + ``scipy.ndimage`` (both already core dependencies).
 """
@@ -77,7 +95,12 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 SCALE_FILENAME = "scale.json"
-METHODS = ("profile", "word", "lines")
+METHODS = ("straight", "lines", "profile", "word")
+DEFAULT_METHOD = "straight"
+DEFAULT_LINE_BODY = 11.7       # px: `mole prep`'s target for ``straight``. The encoder's own training
+                               # scale, and the scale at which the collections above were scored.
+                               # One fixed number, so collections prepared apart stay comparable.
+LEGACY_METHOD = "profile"      # what a target recorded without a method was measured with
 
 # --- profile estimator -------------------------------------------------------
 MIN_PITCH = 8               # px: a line pitch below this is noise, not writing
@@ -112,11 +135,19 @@ MAX_WIDTH_FRACTION = 0.7    # a blob spanning >70% of the zone is a merged line,
 # --- shared ------------------------------------------------------------------
 INK_COVERAGE = (0.002, 0.35)   # plausible ink share of a text page; outside = failed binarization
 SCALE_CLAMP = (0.25, 4.0)      # a factor outside this says the estimate is wrong, not the page
+LINE_CLAMP = (1 / 12, 2.0)     # line-body methods: large script on high-resolution scans really
+                               # does need more than 4x reduction; enlarging past 2x adds nothing
 RESIZE_EPS = 0.03              # |s-1| under the estimator's own ~4% repeatability: don't resample
 DEFAULT_TARGET_MODULE = 24.0   # px: fallback target (~1.5 ViT-S/16 patches per x-height band)
 DEFAULT_SAMPLE = 200           # pages sampled when measuring a corpus median
 
 _BITONAL_FRACTION = 0.98    # share of near-0/near-255 pixels above which a page counts as binary
+
+
+
+def clamp_for(method: str) -> tuple[float, float]:
+    """Limits on the resampling factor for a measuring method."""
+    return LINE_CLAMP if method == "straight" else SCALE_CLAMP
 
 
 # ----------------------------------------------------------------- ink mask
@@ -135,13 +166,19 @@ def _intensity(img, zone: Sequence[int] | None = None):
             arr = arr * 255.0 if float(arr.max(initial=0.0)) <= 1.0 else arr
         arr = arr.astype(np.uint8, copy=False)
     if zone is not None:
-        h, w = arr.shape
-        x0, y0, x1, y1 = (int(round(v)) for v in zone)
-        x0, y0 = max(0, x0), max(0, y0)
-        x1, y1 = min(w, x1), min(h, y1)
-        if x1 - x0 >= 2 and y1 - y0 >= 2:      # ignore a degenerate zone rather than crash
-            arr = arr[y0:y1, x0:x1]
+        x0, y0, x1, y1 = _zone_box(zone, arr.shape[::-1])
+        arr = arr[y0:y1, x0:x1]
     return arr
+
+
+def _zone_box(zone: Sequence[int] | None, size: tuple[int, int]) -> tuple[int, int, int, int]:
+    """``zone`` clipped to the page; the whole page if there is none or it is degenerate."""
+    w, h = size
+    if zone is None:
+        return (0, 0, w, h)
+    x0, y0, x1, y1 = (int(round(v)) for v in zone)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    return (x0, y0, x1, y1) if x1 - x0 >= 2 and y1 - y0 >= 2 else (0, 0, w, h)
 
 
 def _otsu(g) -> int:
@@ -195,6 +232,7 @@ class ModuleEstimate:
     confidence: float = 0.0             # 0..1: min(autocorrelation peak, fold contrast)
     method: str = "profile"
     n_blobs: int = 0                    # word method only
+    lines: tuple | None = field(default=None, repr=False, compare=False)  # straight method only
 
     def __bool__(self) -> bool:
         return self.module is not None
@@ -328,14 +366,42 @@ def _support_box(mask) -> tuple[int, int, int, int] | None:
     return (x0, y0, x1, y1) if 0.1 <= share <= 0.9 else None
 
 
-def estimate_module(img, zone: Sequence[int] | None = None, *, method: str = "profile",
-                    min_confidence: float = MIN_CONFIDENCE) -> ModuleEstimate:
+def _line_page(source, mask):
+    """The image Manicule looks at: the page itself, or clean ink if it is bitonal."""
+    import numpy as np
+    from PIL import Image
+
+    if _is_bitonal(source):
+        return Image.fromarray(np.where(mask, 0, 255).astype(np.uint8), mode="L")
+    return source if isinstance(source, Image.Image) else Image.fromarray(np.asarray(source))
+
+
+def _estimate_straight(mask, source, zone, lines) -> ModuleEstimate:
+    """Line body (px) of the straightened lines; see :mod:`mole.prep.lines`."""
+    from mole.prep.lines import find_lines, line_body
+
+    if lines is None:
+        page = _line_page(source, mask)
+        if page.size != mask.shape[::-1]:
+            page = page.crop(_zone_box(zone, page.size))
+        lines = find_lines(page)
+    body, share = line_body(mask, lines)
+    return ModuleEstimate(body, None, float(share), "straight", lines=tuple(lines))
+
+
+def estimate_module(img, zone: Sequence[int] | None = None, *, method: str = DEFAULT_METHOD,
+                    min_confidence: float = MIN_CONFIDENCE, source=None,
+                    lines=None) -> ModuleEstimate:
     """Measure a page's script module (px) — see the module docstring for the method.
 
     ``zone`` (``x0, y0, x1, y1``, e.g. from ``zones.json``) restricts the
     measurement to the text area: margins, rulers and decoration otherwise skew
     it. Returns an estimate whose ``module`` is ``None`` when the page cannot be
     trusted to have been measured.
+
+    ``straight`` only: ``source`` is the page before binarization (same size as
+    ``img``), on which the lines are found best; ``lines`` hands over lines already
+    found (``estimate.lines``, scaled to this page) so the detector need not run again.
     """
     if method not in METHODS:
         raise ValueError(f"scale method must be one of {METHODS}, got {method!r}")
@@ -345,11 +411,14 @@ def estimate_module(img, zone: Sequence[int] | None = None, *, method: str = "pr
         support = _support_box(mask)               # a dark photographic background?
         if support is not None:
             mask = ink_mask(img, support)
+            zone = support
             coverage = float(mask.mean()) if mask.size else 0.0
     if not INK_COVERAGE[0] <= coverage <= INK_COVERAGE[1]:
         # A blank page, or a binarization that turned the parchment into ink —
         # either way there is nothing to measure and nothing worth resampling.
         return ModuleEstimate(None, method=method)
+    if method == "straight":
+        return _estimate_straight(mask, img if source is None else source, zone, lines)
     if method == "word":
         return _estimate_word(mask)
     profile = _row_profile(mask)
@@ -638,7 +707,7 @@ def find_scale(dataset_root: str | Path) -> Path | None:
 def scale_meta(target: float, method: str, source: str, **extra: Any) -> dict[str, Any]:
     """Standard ``scale.json`` meta block."""
     return {"method": method, "script_module_target": float(target), "target_source": source,
-            "clamp": list(SCALE_CLAMP), "created": _dt.datetime.now().isoformat(timespec="seconds"),
+            "clamp": list(clamp_for(method)), "created": _dt.datetime.now().isoformat(timespec="seconds"),
             **extra}
 
 
@@ -670,17 +739,22 @@ class PageScaler:
     the regime the VLAD codebook learned its vocabulary in.
     """
 
-    def __init__(self, target: float, *, method: str = "profile",
+    def __init__(self, target: float, *, method: str = DEFAULT_METHOD,
                  manifest: ScaleManifest | None = None,
-                 clamp: tuple[float, float] = SCALE_CLAMP, rethreshold: bool = False):
+                 clamp: tuple[float, float] | None = None, rethreshold: bool = False):
         if target <= 0:
             raise ValueError(f"target script module must be positive, got {target!r}")
         if method not in METHODS:
             raise ValueError(f"scale method must be one of {METHODS}, got {method!r}")
         self.target = float(target)
         self.method = method
+        if manifest is not None and manifest.meta.get("method", LEGACY_METHOD) != method:
+            print(f"[mole] scale: scale.json was measured with "
+                  f"{manifest.meta.get('method', LEGACY_METHOD)!r}, this run uses {method!r}: "
+                  f"measuring the pages again")
+            manifest = None                     # another unit: its numbers do not apply
         self.manifest = manifest
-        self.clamp = clamp
+        self.clamp = clamp or clamp_for(method)
         self.rethreshold = rethreshold
         self.factors: list[float] = []
         self.modules: list[float] = []
@@ -740,7 +814,7 @@ class CorpusScale:
     n_measured: int
     n_failed: int
     directory: str = ""
-    method: str = "profile"
+    method: str = DEFAULT_METHOD
 
     @property
     def quartiles(self) -> tuple[float, float] | None:
@@ -774,7 +848,7 @@ def _is_bitonal(img) -> bool:
 
 
 def measure_corpus(directory: str | Path, *, sample: int | None = DEFAULT_SAMPLE,
-                   method: str = "profile", binarize: str = "auto",
+                   method: str = DEFAULT_METHOD, binarize: str = "auto",
                    max_side: int | None = None, sauvola_window: int = 25,
                    sauvola_k: float = 0.2, use_zones: bool = True,
                    reuse_manifest: bool = True, progress: bool = True) -> CorpusScale:
@@ -808,12 +882,14 @@ def measure_corpus(directory: str | Path, *, sample: int | None = DEFAULT_SAMPLE
     zones = load_zones(zpath) if zpath else None
     spath = find_scale(directory) if reuse_manifest else None
     manifest = load_scale(spath) if spath else None
+    if manifest is not None and manifest.meta.get("method", LEGACY_METHOD) != method:
+        manifest = None                         # measured in another unit
 
     modules: dict[str, float] = {}
     n_failed = 0
     it = track(files, f"Measuring {directory.name}", unit="page") if progress else files
     for f in it:
-        page = downscale_max_side(load_rgb(f), max_side)
+        page = source = downscale_max_side(load_rgb(f), max_side)
         if binarize == "sauvola" or (binarize == "auto" and not _is_bitonal(page)):
             from mole.prep.stretch import bbox_mask
             zone = zone_for(zones, f.name, page.size)
@@ -824,7 +900,7 @@ def measure_corpus(directory: str | Path, *, sample: int | None = DEFAULT_SAMPLE
         value = manifest.module_for(f.name, size=page.size) if manifest else None
         if value is None:
             value = estimate_module(page, zone_for(zones, f.name, page.size),
-                                    method=method).module
+                                    method=method, source=source).module
         if value is None:
             n_failed += 1
         else:

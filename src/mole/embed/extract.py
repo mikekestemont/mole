@@ -165,22 +165,45 @@ def codebook_module_target(codebook_from: str | Path | None) -> float | None:
     the same script scale. (``word_height_target`` is accepted as an alias — the
     name the original plan used.)
     """
-    if codebook_from is None:
-        return None
-    sidecar = Path(str(codebook_from) + ".json")
-    if not sidecar.is_file():
-        return None
-    try:
-        prov = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return None
+    prov = _codebook_provenance(codebook_from)
     target = prov.get("script_module_target", prov.get("word_height_target"))
     return float(target) if target else None
 
 
-def _merged_scale_manifest(dirs: Sequence[Path]):
-    """Union of the ``scale.json`` manifests of these folders (page names are unique)."""
-    from mole.prep.scale import ScaleManifest, find_scale, load_scale
+def _codebook_provenance(codebook_from: str | Path | None) -> dict:
+    """The codebook's ``.json`` sidecar, or ``{}`` if it has none that can be read."""
+    if codebook_from is None:
+        return {}
+    sidecar = Path(str(codebook_from) + ".json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        return json.loads(sidecar.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _scale_method(given: str | None, prov: dict | None, inherited: bool) -> str:
+    """How to measure the script module: a target only means something in its own unit.
+
+    An explicit method wins. A target inherited from a codebook brings the method it
+    was measured with (sidecars from before methods were recorded: ``profile``).
+    Otherwise it is the default.
+    """
+    from mole.prep.scale import DEFAULT_METHOD, LEGACY_METHOD
+
+    if given:
+        return given
+    return (prov or {}).get("scale_method", LEGACY_METHOD) if inherited else DEFAULT_METHOD
+
+
+def _merged_scale_manifest(dirs: Sequence[Path], method: str):
+    """Union of these folders' ``scale.json`` manifests that were measured with ``method``.
+
+    Page names are unique. A manifest from another method is in another unit, so its
+    pages are measured again.
+    """
+    from mole.prep.scale import LEGACY_METHOD, ScaleManifest, find_scale, load_scale
 
     merged = None
     for d in dirs:
@@ -188,6 +211,11 @@ def _merged_scale_manifest(dirs: Sequence[Path]):
         if path is None:
             continue
         found = load_scale(path)
+        recorded = found.meta.get("method", LEGACY_METHOD)
+        if recorded != method:
+            print(f"[mole] scale: {d.name}/scale.json was measured with {recorded!r}, this "
+                  f"run uses {method!r}: measuring its pages again")
+            continue
         if merged is None:
             merged = ScaleManifest(meta=dict(found.meta))
         merged.images.update(found.images)
@@ -196,7 +224,7 @@ def _merged_scale_manifest(dirs: Sequence[Path]):
 
 def _resolve_scaler(input_dirs: Sequence[Path], *, codebook_from=None,
                     scale_normalize: bool | None, target_module: float | None,
-                    scale_method: str = "profile"):
+                    scale_method: str | None = None):
     """Build the :class:`PageScaler` for this run, or ``None`` if not normalizing.
 
     Off unless a target exists: an explicit ``target_module``, or one carried by
@@ -217,8 +245,10 @@ def _resolve_scaler(input_dirs: Sequence[Path], *, codebook_from=None,
                 "or use a --codebook-from whose .json provenance records one "
                 "(fit it with `mole codebook --scale-target auto`).")
         return None, None
-    scaler = PageScaler(target, method=scale_method,
-                        manifest=_merged_scale_manifest(input_dirs))
+    method = _scale_method(scale_method, _codebook_provenance(codebook_from),
+                           inherited=not target_module)
+    scaler = PageScaler(target, method=method,
+                        manifest=_merged_scale_manifest(input_dirs, method))
     return scaler, target
 
 
@@ -245,7 +275,7 @@ def _fit_scale_target(dirs: Sequence[Path], scale_target: str | float | None,
     target = float(scale_target)
     print(f"[mole] scale: fitting at a {target:.1f}px module (pages resampled on the fly)")
     return target, PageScaler(target, method=scale_method,
-                              manifest=_merged_scale_manifest(dirs))
+                              manifest=_merged_scale_manifest(dirs, scale_method))
 
 
 def _rescale_page(scaler, page, entry: PageEntry, settings: dict) -> tuple:
@@ -539,7 +569,7 @@ def fit_corpus_codebook(checkpoint: str | Path, input_dirs: Sequence[str | Path]
                         window_foreground_threshold: float = 0.025,
                         invert: bool | None = None,
                         scale_target: str | float | None = None,
-                        scale_method: str = "profile",
+                        scale_method: str | None = None,
                         adapt_from: str | Path | None = None,
                         adapt_min_assigned: int = 50,
                         kmeans_batch_size: int = _vlad.KMEANS_BATCH_SIZE_DEFAULT,
@@ -599,6 +629,7 @@ def fit_corpus_codebook(checkpoint: str | Path, input_dirs: Sequence[str | Path]
             inherited = parent_prov.get("script_module_target")
             if inherited:
                 scale_target = float(inherited)
+                scale_method = _scale_method(scale_method, parent_prov, inherited=True)
                 print(f"[mole] adapt: inheriting the parent's {inherited}px script module")
 
     dev = torch.device(device) if device else _pick_device()
@@ -636,6 +667,7 @@ def fit_corpus_codebook(checkpoint: str | Path, input_dirs: Sequence[str | Path]
         per_dataset[d.name] = len(p)
         pages.extend(p)
 
+    scale_method = _scale_method(scale_method, None, inherited=False)
     module_target, scaler = _fit_scale_target(dirs, scale_target, scale_method)
 
     transform = _build_transform(meta["model_size"])
@@ -755,7 +787,7 @@ def embed(checkpoint: str | Path, input_dir: str | Path, output: str | Path,
           gmp_gamma: float = 1000.0, invert: bool | None = None,
           codebook_from: str | Path | None = None, whiten_dim: int | None = None,
           whiten_from: str | Path | None = None, scale_normalize: bool | None = None,
-          target_module: float | None = None, scale_method: str = "profile"):
+          target_module: float | None = None, scale_method: str | None = None):
     """Extract page embeddings for a folder of images.
 
     Grayscale inputs are replicated to 3 channels transparently. Output is a

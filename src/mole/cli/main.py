@@ -110,19 +110,26 @@ def prep(
         None, "--docres-weights",
         help="Local docres.pkl instead of the cached download (also $MOLE_DOCRES_WEIGHTS)."),
     max_side: int = typer.Option(0, help="Downscale longest side to <= N px before binarizing (0 = off, never upsamples)."),
-    normalize_scale: str = typer.Option(
-        "none", "--normalize-scale",
-        help="Resample every page to a constant SCRIPT scale after binarizing: 'none' "
-             "(default), 'profile' (folded row-profile band height — the reliable one) "
-             "'lines' (per-line ink-band height at half maximum, measured in narrow strips: "
-             "Tim Raven's line body; robust to slanted lines; its own unit, ~0.6 x the "
-             "profile module) or 'word' (word-blob heights; kept for ablation, far noisier). Needed for "
+    normalize_scale: Optional[str] = typer.Option(
+        None, "--normalize-scale",
+        help="With --binarize, every page is resampled to a constant SCRIPT scale. How the "
+             "script is measured: 'straight' (default: the ink-band height of the text lines, "
+             "found by Manicule and straightened; Tim Raven's line body), 'none' (keep the "
+             "original scale), 'lines' (nearly the same "
+             "without a detector, in narrow strips), 'profile' (folded row profile; the old "
+             "method, about 1.8 x larger numbers) or 'word' (word blobs; for ablation). Needed for "
              "cross-material retrieval: --max-side normalizes page size, not script size."),
-    target_module: float = typer.Option(
-        0.0, "--target-module",
-        help="Script module to normalize to, in px (0 = this corpus's own median). Pass "
+    target_module: Optional[float] = typer.Option(
+        None, "--target-module",
+        help="Script module to normalize to, in px (default: 11.7 for 'straight', the encoder's "
+             "training scale; otherwise, or with 0, this corpus's own median). Pass "
              "the value a codebook was fitted at to bring a new corpus into its space; "
              "`mole scale-target` prints it. NB pages may be UPSCALED past --max-side."),
+    flatten: bool = typer.Option(
+        True, "--flatten/--no-flatten",
+        help="With --binarize, warp every page so that its text lines run level (on by "
+             "default). Columns of pixels only move up or down; pages without usable lines "
+             "stay as they are. Needs mole[detect]."),
 ) -> None:
     """Detect the main handwritten text zone of each page and store coordinates.
 
@@ -135,18 +142,30 @@ def prep(
     --binarize docres uses DocRes on the same grey pages, keeping Sauvola where DocRes
     loses the ink; the choice per page lands in <out>/binarize.csv.
     Grayscale is percentile-stretched first (p2→20, p98→255; --no-stretch to skip).
-    Add --normalize-scale profile to also equalise the script scale across pages;
-    the per-page factors land in <out>/scale.json and in the QC sheet.
+    The script scale is equalised across pages too (--normalize-scale none to keep the
+    original scale, e.g. for a model or codebook made at that scale); the per-page
+    factors land in <out>/scale.json and in the QC sheet. And each page is flattened
+    along its text lines (--no-flatten to skip); see <out>/flatten.csv.
     """
     if binarize != "none":
         from mole.prep.binarize import binarize_folder
+        from mole.prep.scale import DEFAULT_LINE_BODY, DEFAULT_METHOD
+
+        normalize_scale = normalize_scale or DEFAULT_METHOD
+        if target_module is None and normalize_scale == "straight":
+            target_module = DEFAULT_LINE_BODY
 
         out_dir = binarize_out or input_dir.parent / f"{input_dir.name}-bin"
-        recs = binarize_folder(input_dir, out_dir, method=binarize, window=sauvola_window,
-                               k=sauvola_k, max_side=max_side or None, sample=sample, qc_html=qc,
-                               normalize_scale=normalize_scale,
-                               target_module=target_module or None, stretch=stretch,
-                               docres_min_ink=docres_min_ink, docres_weights=docres_weights)
+        try:
+            recs = binarize_folder(input_dir, out_dir, method=binarize, window=sauvola_window,
+                                   k=sauvola_k, max_side=max_side or None, sample=sample,
+                                   qc_html=qc, normalize_scale=normalize_scale,
+                                   target_module=target_module or None, stretch=stretch,
+                                   flatten=flatten,
+                                   docres_min_ink=docres_min_ink, docres_weights=docres_weights)
+        except ImportError as e:
+            console.print(str(e), style="red", markup=False)
+            raise typer.Exit(code=1)
         if sample is not None:
             console.print(f"[yellow]preview only ({len(recs)} images) — nothing written; "
                           f"tune --sauvola-window/--sauvola-k, then re-run without --sample[/yellow]")
@@ -154,6 +173,10 @@ def prep(
             console.print(f"[green]✓ binarized {len(recs)} images → {out_dir}[/green]")
             if (out_dir / "labels.csv").is_file():
                 console.print(f"[green]✓ labels.csv carried over (extensions → .png) → {out_dir}/labels.csv[/green]")
+            if flatten:
+                level = sum(1 for r in recs if "bend_before" in r)
+                console.print(f"[green]✓ flattened {level} of {len(recs)} pages → "
+                              f"{out_dir}/flatten.csv[/green]")
             if normalize_scale != "none":
                 console.print(f"[green]✓ scale factors → {out_dir}/scale.json[/green]")
             if binarize == "docres":
@@ -163,7 +186,7 @@ def prep(
         console.print(f"[green]✓ QC sheet → {qc}[/green]")
         return
 
-    if normalize_scale != "none":
+    if normalize_scale not in (None, "none"):
         console.print("[red]--normalize-scale needs --binarize sauvola or docres: the module is measured "
                       "on the binarization and the resampled pages are what gets written.[/red]")
         raise typer.Exit(code=1)
@@ -215,7 +238,8 @@ def prep(
 def scale_target(
     datasets: list[Path] = typer.Argument(..., help="One or more dataset dirs to measure."),
     sample: int = typer.Option(200, help="Pages per dataset (deterministic, evenly spaced)."),
-    method: str = typer.Option("profile", help="profile (default) | word — see mole.prep.scale."),
+    method: str = typer.Option(
+        "straight", help="straight (default) | lines | profile | word — see mole.prep.scale."),
     max_side: int = typer.Option(0, help="Cap the longest side first (match your prep run)."),
     write_codebook: Optional[Path] = typer.Option(
         None, "--write-codebook",
@@ -425,7 +449,9 @@ def embed(
     target_module: float = typer.Option(
         0.0, "--target-module", help="Script module in px to normalize to (overrides the "
                                      "codebook's). `mole scale-target` prints it."),
-    scale_method: str = typer.Option("profile", help="Module estimator: profile | word."),
+    scale_method: Optional[str] = typer.Option(
+        None, help="Script-size measure: straight | lines | profile | word (default: the one the "
+                   "inherited target was measured with, else straight)."),
     set_: list[str] = typer.Option([], "--set", help="Override embed geometry, e.g. window_size=384."),
 ) -> None:
     """Extract page embeddings (mean/cls/vlad/patches) with lineage stamping.
@@ -487,7 +513,9 @@ def codebook(
              "corpus's median module and record it — nothing is resampled) or a number in "
              "px (resample the fit pages to it first). Either way `mole embed "
              "--codebook-from` then normalizes every corpus to that module. Default: off."),
-    scale_method: str = typer.Option("profile", help="Module estimator: profile | word."),
+    scale_method: Optional[str] = typer.Option(
+        None, help="Script-size measure: straight | lines | profile | word (default: the one the "
+                   "inherited target was measured with, else straight)."),
     adapt_from: Optional[Path] = typer.Option(
         None, "--adapt-from",
         help="VOCABULARY ADAPTATION (All About VLAD, CVPR 2013): instead of clustering, "

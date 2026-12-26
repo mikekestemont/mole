@@ -64,7 +64,7 @@ def ink_page(path: str | Path, module: float | None = DEFAULT_MODULE) -> np.ndar
     if a.mean() < 128:                                   # ink is the minority tone
         img = Image.fromarray(255 - a)
     if module:
-        found = estimate_module(img).module
+        found = estimate_module(img, method="profile").module
         if found:
             factor = float(np.clip(module / found, *SCALE_CLAMP))
             img = resample(img, factor)

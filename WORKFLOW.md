@@ -118,29 +118,51 @@ Pages run in 1,024 px tiles: a few seconds per page on a GPU or Apple MPS, minut
 On MPS the first page adds a few minutes of kernel compilation.
 
 ```bash
-# scale: also resample every page to a constant script module (this corpus's own median)
+# by default every page is flattened and resampled to a constant script module
+mole prep data/samples --binarize sauvola --binarize-out data/samples-bin
+# keep the original scale instead, e.g. for a model or codebook made at that scale
 mole prep data/samples --binarize sauvola --binarize-out data/samples-bin \
-    --normalize-scale profile
+    --normalize-scale none
+# and leave curved lines as they are, too (as before December 2026)
+mole prep data/samples --binarize sauvola --binarize-out data/samples-bin \
+    --normalize-scale none --no-flatten
 ```
 
-The **script module** is the height of the body of the writing (roughly the x-height),
-measured by folding the page's row-ink profile onto one line period — a whole-page
-statistic, so it does not depend on finding individual words. `--normalize-scale profile`
-measures it per page and resamples the *grayscale* original before re-thresholding, so the
-ink stays clean rather than being rescaled as a bitmap. `word` (word-blob heights) exists
-for ablation and is considerably noisier.
+**Flattening** warps the page so that its text lines run level, using the lines Manicule
+finds. Columns of pixels only move up or down, so letters are never rotated and no text is
+lost or repeated; the wedges this leaves at the top and bottom stay white. Pages without
+usable lines are left alone. `flatten.csv` in the output folder lists how far the lines of
+each page drifted before and after, in line heights. On four charter collections the gain in
+writer retrieval was small (at best +0.01 mAP), with no loss beyond chance (`mole.prep.flatten`).
+
+The **script module** is the height of the body of the writing (roughly the x-height).
+`straight` measures it as Tim Raven's *line body*: Manicule finds the text lines, each line
+is straightened, and the height of its ink band is taken at half its peak; the page's value
+is the median over the lines, longer lines counting more. Curved and slanting lines are
+therefore no problem. The page is then resampled from the *grayscale* original before
+re-thresholding, so the ink stays clean rather than being rescaled as a bitmap.
+
+Other measures: `lines` (nearly the same, in narrow strips, without a detector), `profile`
+(the old default, which folds the whole page onto one line and suffers from curved lines) and
+`word` (word blobs, for ablation). Their numbers are **not interchangeable**: a target belongs
+to the measure it was made with. mole records the two together and measures again when they
+do not match. Codebooks from before December 2026 keep using `profile`.
 
 This matters because a 224px window is a *physical* crop: at 12px/letter it sees a
 paragraph, at 40px/letter a few characters. `--max-side` does **not** substitute for it —
 that normalizes page size, and two pages of equal pixel size can still hold script at
 wildly different scales. Note that normalizing may **upscale** pages past `--max-side`.
 
-To bring several corpora into one shared scale, measure them first and pass one target:
+The default target is a line body of 11.7 px, the scale the encoder was trained at. It is the
+same for every corpus, so corpora prepared separately can be compared. In a corpus whose script
+is already about that size, scaling changes little.
+
+For another shared scale, measure the corpora first and pass one target:
 
 ```bash
 mole scale-target data/leroy data/sluis-bin data/brackley-2350   # prints a pooled median
 mole prep data/leroy --binarize sauvola --binarize-out data/leroy-bin \
-    --normalize-scale profile --target-module 22.0
+    --target-module 14.0
 ```
 
 Artifacts: the binarized folder, plus `scale.json` inside it recording the target, the

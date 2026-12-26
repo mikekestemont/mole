@@ -22,6 +22,10 @@ which is the only way to avoid aliasing bitonal strokes. The Sauvola window is
 scaled along with the page so thresholding sees the same amount of *script* it
 would have at the original resolution.
 
+``flatten`` first lays the writing out level (:mod:`mole.prep.flatten`): the page is
+warped along its text lines before it is resampled and thresholded, so its pixels are
+still thresholded only once. How bent each page was goes to ``<out_dir>/flatten.csv``.
+
 ``method="docres"`` thresholds the same grey page with DocRes instead
 (:mod:`mole.prep.docres`), a learned binarizer that removes parchment grain, stains
 and dark edges that Sauvola keeps. It can also drop most of the ink on pale or
@@ -45,6 +49,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 METHODS = ("sauvola", "docres")
 DOCRES_MIN_INK = 0.3  # keep Sauvola where DocRes retains less than this share of its ink
 BINARIZE_LOG = "binarize.csv"
+FLATTEN_LOG = "flatten.csv"
 QC_MAX_ROWS = 40      # a full-run QC sheet shows at most this many evenly-spaced rows
 
 
@@ -230,6 +235,7 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
                     window: int = 25, k: float = 0.2, max_side: int | None = None,
                     sample: int | None = None, qc_html: str | Path | None = None,
                     normalize_scale: str = "none", target_module: float | None = None,
+                    flatten: bool = False,
                     scale_sample: int | None = None, stretch: bool = True,
                     docres_min_ink: float = DOCRES_MIN_INK,
                     docres_weights: str | Path | None = None):
@@ -243,11 +249,14 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
     (p2→20, p98→255; skipped on bitonal pages). When ``zones.json`` is present,
     percentiles are estimated inside the text-zone bbox.
 
-    ``normalize_scale`` (``"profile"`` / ``"word"``, see :mod:`mole.prep.scale`)
+    ``normalize_scale`` (``"straight"`` recommended; see :mod:`mole.prep.scale`)
     additionally resamples each page to a constant script module: ``target_module``
     px, or the corpus's own median if not given. Every page's module before and
     after is recorded in ``<out_dir>/scale.json``, which is both the provenance and
     the evidence that the scales collapsed.
+
+    ``flatten`` warps each page so that its text lines run level (needs the Manicule
+    detector); pages without usable lines stay as they are.
 
     ``method="docres"`` binarizes the final grey page (after any resampling) with
     DocRes, keeping the Sauvola bitmap where DocRes retains less than
@@ -260,6 +269,7 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
     from mole.data.patches import load_rgb  # robust loader (multi-frame TIFF etc.)
     from mole.data.zones import find_zones, load_zones
     from mole.prep import scale as _scale
+    from mole.prep.flatten import trusted
     from mole.prep.stretch import bbox_mask
     from mole.progress import track
 
@@ -317,31 +327,50 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         final_img, final_mask = capped, mask
         rec = {"src": p, "dst": out_dir / f"{p.stem}.png", "orig_size": orig.size,
                "final_size": binary.size, "stretched": bool(stretch)}
+        flat, valid = (_flatten(capped, binary) if flatten else None), None
+        if flat is not None:
+            final_img = flat.image
+            final_mask = flat.valid if mask is None else flat.warp_mask(mask)
+            rec.update(bend_before=flat.bend_before, bend_after=flat.bend_after)
+        est, factor = None, 1.0
         if normalizing:
-            est = _scale.estimate_module(binary, zone, method=normalize_scale)
-            factor = _scale.scale_factor(est.module, target)
-            if est.module is not None and abs(factor - 1.0) >= _scale.RESIZE_EPS:
-                # Resample the GRAYSCALE original and threshold again: resampling a
-                # bitonal image aliases its strokes. The Sauvola window rides along
-                # with the page so it still spans the same amount of script.
-                resampled = _scale.resample(capped, factor)
-                rzone = _scale.scaled_zone(zone, factor)
-                rmask = bbox_mask(resampled.size[::-1], rzone) if stretch else None
-                binary = binarize_image(resampled,
-                                        window=_odd(window * factor), k=k,
-                                        stretch=stretch, stretch_mask=rmask)
-                final_img, final_mask = resampled, rmask
-                out_est = _scale.estimate_module(binary, rzone, method=normalize_scale)
-            else:
-                factor, out_est = 1.0, est
-            rec.update(module=est.module, scale=factor, module_out=out_est.module,
-                       final_size=binary.size)
+            est = _scale.estimate_module(binary, zone, method=normalize_scale, source=capped)
+            factor = _scale.scale_factor(est.module, target, _scale.clamp_for(normalize_scale))
+            if est.module is None or abs(factor - 1.0) < _scale.RESIZE_EPS:
+                factor = 1.0
+        if flat is not None or factor != 1.0:
+            # Warp and resample the GRAYSCALE original and threshold again: doing it to a
+            # bitonal image aliases its strokes. The Sauvola window rides along with the
+            # page so it still spans the same amount of script.
+            size = final_img.size
+            final_img = _scale.resample(final_img, factor)
+            final_mask = _resized(final_mask, size, final_img.size)
+            binary = binarize_image(final_img, window=_odd(window * factor), k=k,
+                                    stretch=stretch, stretch_mask=final_mask)
+            if flat is not None:
+                valid = trusted(flat.valid, final_img.size)
+                binary = _blank(binary, valid)
+        rec["final_size"] = binary.size
+        if normalizing:
+            out_est = est
+            if flat is not None or factor != 1.0:
+                rzone = _scale.scaled_zone(zone, factor) if flat is None else _box(final_mask)
+                if normalize_scale == "straight" and flat is not None:
+                    out_module = _module_on_lines(binary, flat.lines, factor, rzone)
+                    out_est = _scale.ModuleEstimate(out_module, method="straight")
+                else:
+                    out_est = _scale.estimate_module(
+                        binary, rzone, method=normalize_scale, source=final_img,
+                        lines=None if est.lines is None else [t.scaled(factor) for t in est.lines])
+            rec.update(module=est.module, scale=factor, module_out=out_est.module)
             manifest.images[rec["dst"].name] = _scale.ScaleEntry(
                 module=est.module, scale=factor, size=binary.size, pitch=est.pitch,
                 confidence=round(est.confidence, 3), module_out=out_est.module)
         if docres is not None:
             binary = _docres_or_sauvola(rec, binary, final_img, final_mask, docres,
                                         stretch=stretch, min_ink=docres_min_ink)
+            if valid is not None:
+                binary = _blank(binary, valid)
         if not preview:
             binary.save(rec["dst"])
         if qc_html and i in qc_rows:            # retain images only for QC-shown rows
@@ -352,6 +381,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         _carry_labels(input_dir, out_dir)
         if docres is not None:
             _write_binarize_log(out_dir / BINARIZE_LOG, records)
+        if flatten:
+            _write_flatten_log(out_dir / FLATTEN_LOG, records)
         if normalizing:
             manifest.meta = _scale.scale_meta(
                 target, normalize_scale, target_source,
@@ -367,6 +398,67 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         r.pop("orig", None)
         r.pop("binary", None)
     return records
+
+
+def _flatten(page, binary):
+    """``page`` flattened along its text lines, or ``None`` if there are none to go by."""
+    from mole.prep import lines
+    from mole.prep.flatten import flatten_page
+    from mole.prep.scale import _line_page, ink_mask
+
+    ink = ink_mask(binary)
+    return flatten_page(page, ink, lines.find_lines(_line_page(page, ink)))
+
+
+def _resized(mask, size: tuple[int, int], new: tuple[int, int]):
+    """A page mask carried through a resample of the page from ``size`` to ``new``."""
+    import numpy as np
+    from PIL import Image
+
+    if mask is None or size == new:
+        return mask
+    return np.asarray(Image.fromarray(mask.astype(np.uint8)).resize(new, Image.NEAREST)) > 0
+
+
+def _blank(binary, valid):
+    """``binary`` with everything outside ``valid`` turned into white background."""
+    import numpy as np
+    from PIL import Image
+
+    return Image.fromarray(np.where(valid, np.asarray(binary), 255).astype(np.uint8), mode="L")
+
+
+def _box(mask) -> tuple[int, int, int, int] | None:
+    """Bounding box of a page mask."""
+    import numpy as np
+
+    ys, xs = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    return (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1) if len(xs) else None
+
+
+def _module_on_lines(binary, lines, factor: float, box) -> float | None:
+    """Line body on a flattened page, over the lines whose middle lies inside ``box``."""
+    from mole.prep.lines import line_body
+    from mole.prep.scale import ink_mask
+
+    lines = [ln.scaled(factor) for ln in lines]
+    if box is not None:
+        lines = [ln for ln in lines if box[0] <= ln.x[len(ln.x) // 2] < box[2]
+                 and box[1] <= ln.y[len(ln.y) // 2] < box[3]]
+    return line_body(ink_mask(binary), lines)[0]
+
+
+def _write_flatten_log(path: Path, records: list[dict]) -> None:
+    """Which pages were flattened, and how far their lines drifted before and after."""
+    import csv
+
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["filename", "flattened", "bend_before", "bend_after"])
+        for r in records:
+            done = "bend_before" in r
+            w.writerow([r["dst"].name, int(done), round(r["bend_before"], 2) if done else "",
+                        round(r["bend_after"], 2) if done else ""])
 
 
 def _docres_or_sauvola(rec: dict, sauvola, page, zone_mask, docres, *, stretch: bool,
@@ -436,6 +528,13 @@ def _scale_cell(rec: dict) -> str:
             f'×{rec["scale"]:.2f}</span>')
 
 
+def _flat_cell(rec: dict) -> str:
+    """How bent the page's lines were and are (in line heights), if it was flattened."""
+    if "bend_before" not in rec:
+        return ""
+    return f'<br><span class=s>bend {rec["bend_before"]:.1f} → {rec["bend_after"]:.1f}</span>'
+
+
 def _binarizer_cell(rec: dict) -> str:
     """Which bitmap a DocRes run kept for this page, and why."""
     if "binarizer" not in rec:
@@ -457,7 +556,7 @@ def _write_qc(records, out: Path, method: str, window: int, k: float,
         dims = f'{ow}×{oh} → {fw}×{fh}{capped}' if capped else f'{ow}×{oh}'
         rows.append(
             f'<tr><td class="n">{r["src"].name}<br><span class=d>{dims}</span>{_scale_cell(r)}'
-            f'{_binarizer_cell(r)}</td>'
+            f'{_flat_cell(r)}{_binarizer_cell(r)}</td>'
             f'<td><img src="data:image/jpeg;base64,{_thumb_b64(r["orig"])}"></td>'
             f'<td><img src="data:image/jpeg;base64,{_thumb_b64(r["binary"])}"></td>'
             f'<td><img class=detail src="data:image/png;base64,{_detail_b64(_ink_detail_crop(r["binary"]))}"></td></tr>')

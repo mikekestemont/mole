@@ -6,7 +6,7 @@
 # than the colour finetune — no binarized->colour domain gap to cross.
 #
 # Prep the data first (writes data/brackley-set-bin/, capped + binarized):
-#   mole prep data/brackley-set --binarize sauvola --max-side 2048
+#   mole prep data/brackley-set --binarize sauvola --max-side 2048 --normalize-scale none --no-flatten
 #
 # Launch (pick a free GPU; 0 = hwi_paper):
 #   CUDA_VISIBLE_DEVICES=4 mole train configs/brackley_bin.yaml \

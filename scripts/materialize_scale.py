@@ -34,7 +34,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from mole.prep.scale import (PageScaler, ScaleEntry, ScaleManifest, find_scale, load_scale,
+from mole.prep.scale import (DEFAULT_METHOD, PageScaler, ScaleEntry, ScaleManifest, find_scale, load_scale,
                              save_scale, scale_meta)
 from mole.progress import track
 
@@ -42,7 +42,7 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 CARRIED = ("labels.csv", "doc_ids.csv")
 
 
-def materialize(src: Path, dst: Path, target: float, *, method: str = "profile") -> dict:
+def materialize(src: Path, dst: Path, target: float, *, method: str = DEFAULT_METHOD) -> dict:
     if dst.exists() and any(dst.iterdir()):
         raise FileExistsError(f"{dst} exists and is not empty — refusing to overwrite")
     dst.mkdir(parents=True, exist_ok=True)
@@ -78,7 +78,8 @@ def main() -> None:
     ap.add_argument("--target", type=float, required=True, help="Script module in px.")
     ap.add_argument("--suffix", default="-s41",
                     help="Appended to each folder name (write --suffix=-s41: it starts with a dash).")
-    ap.add_argument("--method", default="profile", help="profile | word (mole.prep.scale).")
+    ap.add_argument("--method", default=DEFAULT_METHOD,
+                    help="straight | lines | profile | word: the one --target was measured with.")
     args = ap.parse_args()
     for src in args.dirs:
         dst = src.parent / f"{src.name}{args.suffix}"

@@ -19,7 +19,7 @@
 #
 # Prep (already done):
 #   mole prep ~/SSL_ViT_WR/SSL_ViT_WR/assets/img-antw --binarize sauvola \
-#       --binarize-out data/antwerp-bin
+#       --binarize-out data/antwerp-bin --normalize-scale none --no-flatten
 #   NB no --max-side: Antwerp's height (1229) is already BELOW raven's ~1750 scale,
 #   and page scale proved near-irrelevant anyway (worth 0.009 macro on brackley).
 #

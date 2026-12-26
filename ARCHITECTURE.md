@@ -77,7 +77,8 @@ through `track` so the look is consistent and the backend is swappable in one pl
 | Flips | none, ever | per brief (orientation is signal) |
 | Normalize | ToTensor only (no ImageNet mean/std) | matches the ported checkpoint's training domain; left as a future config switch |
 | Env split | training vs `prep` in separate envs | kraken (if ever used) pins conflicting torch; `requirements-prep.txt` is separate |
-| Script scale | normalize to a constant **script module** (folded row-profile band height), opt-in via `prep --normalize-scale` | px-per-letter is a property of the camera, not the hand; a 224px window means nothing without it. Measured on the page, resampled from grayscale + re-binarized |
+| Script scale | normalize to a constant **script module** (line body: ink-band height of the straightened text lines), on by default in `prep --binarize` (`--normalize-scale none` to skip) | px-per-letter is a property of the camera, not the hand; a 224px window means nothing without it. Measured on the page, resampled from grayscale + re-binarized |
+| Curved lines | page **flattened** along its text lines (vertical shifts only), on by default in `prep --binarize`; `--no-flatten` to skip | curvature comes from the parchment and the photograph, not the hand. Small gain at best on four charter collections, no loss beyond chance (`mole.prep.flatten`) |
 | Tone | percentile stretch (p2→20, p98→255) **before** Sauvola, on by default; `--no-stretch` to skip | camera/microfilm exposure is not the hand; a linear per-page fit scales to other archives with no training. Bitonal pages skipped; text-zone bbox sets the percentiles when `zones.json` is present |
 
 **Augmentation presets** (`data/augment.py::PRESETS`): `mild` / `default` /
@@ -142,7 +143,11 @@ our corpora, a 2.1× span). `--max-side` does not address it: it normalizes *pag
 and two pages of equal pixel size can hold script at very different scales.
 
 - **What is measured.** The *script module*: the height of the body of the writing (≈
-  x-height). Estimated by folding the page's row-ink profile onto one line period —
+  x-height). Since December 2026 the default is `method="straight"`, Tim Raven's line body:
+  Manicule finds the text lines, each is straightened, and the median height of their ink
+  bands at half maximum is taken (`mole.prep.lines`). A target is only valid in the unit of
+  its method, so the two are recorded and inherited together.
+- **The older estimator, `method="profile"`**, works by folding the page's row-ink profile onto one line period —
   period from the autocorrelation of the (smoothed) profile, body height from the **IQR**
   of the folded profile. This is a whole-page statistic: no word or letter segmentation,
   nothing to get wrong per blob. The earlier word-blob estimator survives as

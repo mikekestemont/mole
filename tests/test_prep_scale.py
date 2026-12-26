@@ -14,6 +14,11 @@ from PIL import Image
 from mole.prep import scale as S
 
 
+# The detector-free estimators are tested on synthetic pages; ``straight``, the default,
+# has its own tests in test_prep_lines.py. No test loads the Manicule weights.
+profile = {"method": "profile"}
+
+
 def page(xheight: int = 16, width: int = 720, height: int = 560, seed: int = 0) -> Image.Image:
     """A synthetic ruled page: lines of words built from minims and ascenders.
 
@@ -48,22 +53,22 @@ def rescaled(img: Image.Image, factor: float) -> Image.Image:
 # --------------------------------------------------------------------- estimator
 def test_module_scales_with_the_page():
     base = page(16)
-    m0 = S.script_module(base)
+    m0 = S.script_module(base, **profile)
     assert m0 is not None
     for factor in (0.5, 0.75, 1.5, 2.0):
-        m = S.script_module(rescaled(base, factor))
+        m = S.script_module(rescaled(base, factor), **profile)
         assert m == pytest.approx(m0 * factor, rel=0.08), f"not equivariant at x{factor}"
 
 
 def test_module_tracks_the_script_not_the_page_size():
     # same page dimensions, script twice as big -> module twice as big
-    small = S.script_module(page(10, 720, 560))
-    large = S.script_module(page(20, 720, 560))
+    small = S.script_module(page(10, 720, 560), **profile)
+    large = S.script_module(page(20, 720, 560), **profile)
     assert large == pytest.approx(2 * small, rel=0.15)
 
 
 def test_pitch_and_confidence_are_reported():
-    est = S.estimate_module(page(16))
+    est = S.estimate_module(page(16), **profile)
     assert est and est.method == "profile"
     assert est.pitch == pytest.approx(2.6 * 16, rel=0.1)   # the generator's line pitch
     assert 0.0 < est.confidence <= 1.0
@@ -72,17 +77,17 @@ def test_pitch_and_confidence_are_reported():
 
 def test_unmeasurable_pages_return_none():
     blank = Image.fromarray(np.full((400, 400), 255, np.uint8), "L")
-    assert S.script_module(blank) is None                   # nothing to measure
+    assert S.script_module(blank, **profile) is None                   # nothing to measure
     inked = Image.fromarray(np.zeros((400, 400), np.uint8), "L")
-    assert S.script_module(inked) is None                   # a failed binarization, not a page
+    assert S.script_module(inked, **profile) is None                   # a failed binarization, not a page
     noise = Image.fromarray((np.random.default_rng(0).random((400, 400)) > 0.9).astype(np.uint8) * 255, "L")
-    assert S.script_module(noise) is None                   # no line rhythm
+    assert S.script_module(noise, **profile) is None                   # no line rhythm
 
 
 def test_polarity_is_auto_detected():
     normal = page(16)
     inverted = Image.fromarray(255 - np.asarray(normal), "L")
-    assert S.script_module(inverted) == pytest.approx(S.script_module(normal), rel=0.02)
+    assert S.script_module(inverted, **profile) == pytest.approx(S.script_module(normal, **profile), rel=0.02)
 
 
 def test_zone_restricts_the_measurement():
@@ -90,8 +95,8 @@ def test_zone_restricts_the_measurement():
     p = np.asarray(page(16, 720, 560)).copy()
     p[280:] = 255
     img = Image.fromarray(p, "L")
-    assert S.script_module(img, (0, 0, 720, 280)) is not None
-    assert S.script_module(img, (0, 300, 720, 560)) is None
+    assert S.script_module(img, (0, 0, 720, 280), **profile) is not None
+    assert S.script_module(img, (0, 300, 720, 560), **profile) is None
 
 
 def test_word_method_is_available_and_validated():
@@ -124,9 +129,9 @@ def test_normalization_collapses_a_mixed_scale_corpus():
     achieved = []
     for xheight in (8, 12, 16, 24, 32):
         img = page(xheight, 900, 700)
-        module = S.script_module(img)
+        module = S.script_module(img, **profile)
         out = S.resample(img, S.scale_factor(module, target), rethreshold=True)
-        achieved.append(S.script_module(out))
+        achieved.append(S.script_module(out, **profile))
     assert all(m == pytest.approx(target, rel=0.12) for m in achieved), achieved
     spread = (max(achieved) - min(achieved)) / np.median(achieved)
     assert spread < 0.15
@@ -162,10 +167,10 @@ def test_entry_predicts_the_current_module_when_not_re_measured():
 
 # -------------------------------------------------------------------- PageScaler
 def test_page_scaler_normalizes_and_reports():
-    scaler = S.PageScaler(24.0)
+    scaler = S.PageScaler(24.0, **profile)
     out = scaler.rescale(page(12, 900, 700))
     assert out.changed and out.source == "measured"
-    assert S.script_module(out.image) == pytest.approx(24.0, rel=0.12)
+    assert S.script_module(out.image, **profile) == pytest.approx(24.0, rel=0.12)
     summary = scaler.summary()
     assert summary["pages"] == 1 and summary["rescaled"] == 1
     assert summary["script_module_target"] == 24.0
@@ -177,7 +182,7 @@ def test_page_scaler_reuses_the_manifest_instead_of_measuring():
     manifest = S.ScaleManifest(meta=S.scale_meta(24.0, "profile", "given"))
     manifest.images["p.png"] = S.ScaleEntry(module=12.0, scale=1.0, size=img.size,
                                             module_out=12.0)
-    scaler = S.PageScaler(24.0, manifest=manifest)
+    scaler = S.PageScaler(24.0, manifest=manifest, **profile)
     out = scaler.rescale(img, name="p.png")
     assert out.source == "manifest" and out.module == 12.0
     assert out.factor == pytest.approx(2.0)          # trusted the manifest, not the pixels
@@ -185,15 +190,15 @@ def test_page_scaler_reuses_the_manifest_instead_of_measuring():
 
 
 def test_page_scaler_is_idempotent_on_already_normalized_pages():
-    scaler = S.PageScaler(24.0)
+    scaler = S.PageScaler(24.0, **profile)
     once = scaler.rescale(page(12, 900, 700))
-    twice = S.PageScaler(24.0).rescale(once.image)
+    twice = S.PageScaler(24.0, **profile).rescale(once.image)
     assert not twice.changed and twice.image is once.image
 
 
 def test_page_scaler_leaves_unmeasurable_pages_alone():
     blank = Image.fromarray(np.full((300, 300), 255, np.uint8), "L")
-    scaler = S.PageScaler(24.0)
+    scaler = S.PageScaler(24.0, **profile)
     out = scaler.rescale(blank)
     assert out.factor == 1.0 and out.image is blank and out.source == "unmeasurable"
     assert scaler.summary()["unmeasurable"] == 1
@@ -218,28 +223,28 @@ def _corpus(tmp_path, name, xheights):
 def test_measure_corpus_and_pooled_target(tmp_path):
     small = _corpus(tmp_path, "small", [10, 10, 11, 10])
     large = _corpus(tmp_path, "large", [20, 21, 20, 20])
-    a = S.measure_corpus(small, progress=False)
-    b = S.measure_corpus(large, progress=False)
+    a = S.measure_corpus(small, progress=False, **profile)
+    b = S.measure_corpus(large, progress=False, **profile)
     assert a.n_measured == 4 and a.n_failed == 0
     assert b.median == pytest.approx(2 * a.median, rel=0.15)
     assert a.spread < 0.15                                  # a uniform corpus is tight
 
-    pooled, scans = S.corpus_target([small, large], progress=False)
+    pooled, scans = S.corpus_target([small, large], progress=False, **profile)
     assert len(scans) == 2
     assert min(a.median, b.median) < pooled < max(a.median, b.median)
 
 
 def test_measure_corpus_samples_deterministically(tmp_path):
     folder = _corpus(tmp_path, "many", [12] * 10)
-    scan = S.measure_corpus(folder, sample=4, progress=False)
+    scan = S.measure_corpus(folder, sample=4, progress=False, **profile)
     assert scan.n_measured + scan.n_failed == 4
-    assert list(scan.modules) == list(S.measure_corpus(folder, sample=4, progress=False).modules)
+    assert list(scan.modules) == list(S.measure_corpus(folder, sample=4, progress=False, **profile).modules)
 
 
 def test_measure_corpus_needs_images(tmp_path):
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError):
-        S.measure_corpus(tmp_path / "empty", progress=False)
+        S.measure_corpus(tmp_path / "empty", progress=False, **profile)
 
 
 # ---------------------------------------------------------------- line body (after Raven)

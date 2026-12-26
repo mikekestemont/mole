@@ -106,7 +106,7 @@ def test_normalized_folder_is_recognised_as_already_scaled(tmp_path):
     out = tmp_path / "bin"
     binarize_folder(src, out, normalize_scale="profile", target_module=26.0)
 
-    scaler = S.PageScaler(26.0, manifest=S.load_scale(out / S.SCALE_FILENAME))
+    scaler = S.PageScaler(26.0, method="profile", manifest=S.load_scale(out / S.SCALE_FILENAME))
     for path in sorted(out.glob("*.png")):
         result = scaler.rescale(Image.open(path), name=path.name)
         assert result.source == "manifest"           # answered from prep, nothing re-measured
@@ -170,7 +170,7 @@ def test_embed_scaler_picks_up_the_prep_manifest(tmp_path):
     binarize_folder(src, out, normalize_scale="profile", target_module=26.0)
 
     scaler, target = _resolve_scaler([out], codebook_from=None, scale_normalize=None,
-                                     target_module=26.0)
+                                     target_module=26.0, scale_method="profile")
     assert target == 26.0
     assert scaler.manifest is not None and len(scaler.manifest.images) == 2
 
@@ -187,7 +187,7 @@ def test_rescaled_pages_are_retiled(tmp_path):
     settings = {"window_size": 224, "overlap": 0.0}
     entry = PageEntry(path, window_coords(img.width, img.height, 224, 0.0), None)
 
-    scaler = S.PageScaler(S.script_module(img) * 2)  # ask for twice the module
+    scaler = S.PageScaler(S.script_module(img, method="profile") * 2, method="profile")  # ask for twice the module
     page_out, windows = _rescale_page(scaler, img, entry, settings)
     assert page_out.size[0] == pytest.approx(img.size[0] * 2, rel=0.02)
     assert len(windows) > len(entry.windows)         # a bigger page is tiled into more windows
@@ -207,7 +207,7 @@ def test_zone_is_carried_through_the_rescale(tmp_path):
     settings = {"window_size": 128, "overlap": 0.0}
     entry = PageEntry(path, window_coords(img.width, img.height, 128, 0.0, zone), zone)
 
-    scaler = S.PageScaler(S.script_module(img) * 2)
+    scaler = S.PageScaler(S.script_module(img, method="profile") * 2, method="profile")
     page_out, windows = _rescale_page(scaler, img, entry, settings)
     # windows stay inside the (also doubled) zone rather than spilling over the page
     assert max(w.x + w.size for w in windows) <= page_out.size[0] // 2 + 128
