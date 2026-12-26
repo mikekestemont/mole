@@ -215,7 +215,7 @@ against an embeddings `.npy` + its `.mapping.json`; metrics = mAP / top-k / cros
   `detect.py` (pluggable `TextZoneDetector`: `HeuristicTextZoneDetector` ink-density
   CV default-safe backend + `YoloTextZoneDetector`), `run.py` (`prep_folder`),
   `qc.py` (self-contained HTML contact sheet: original+overlays vs crop, fallbacks
-  flagged). CLI `mole prep IN --method yolo|heuristic --padding --conf --sample --qc
+  flagged). CLI `mole prep IN --method manicule|yolo|heuristic --padding --conf --sample --qc
   [--write-crops DIR] [--zones-out PATH]`.
   - **Preprocessing reuse = zone manifest, not re-cropped images (LOCKED design).**
     prep runs the detector ONCE and writes `zones.json` into the dataset folder
@@ -227,6 +227,8 @@ against an embeddings `.npy` + its `.mapping.json`; metrics = mAP / top-k / cros
     training iteration, padding/classes re-derivable from stored detections, and
     IIIF-streaming-compatible (store coords, not pixels). This also fixed augview
     sampling windows from page background/clutter on full pages.
+  - **Default backend since 2026-12-26 = fine-tuned Manicule** (`ManiculeTextZoneDetector`,
+    YOLO26x-seg, CC0), one outline per block; see WORKFLOW.md §2 for scores.
   - **YOLO backend = `magistermilitum/YOLO_manuscripts`** ("YOLO-gen", Sergio Torres
     Aguilar) — YOLOv11x-OBB, **MIT**, plain `ultralytics` (opt-in `mole[detect]`),
     trained on e-NDP (Parisian registers 1326–1504) + CATMuS + HORAE. Main zone =

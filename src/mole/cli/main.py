@@ -63,7 +63,9 @@ def _main(
 def prep(
     input_dir: Path = typer.Argument(..., help="Folder of page images to preprocess."),
     zones_out: Optional[Path] = typer.Option(None, help="zones.json path (default: <input_dir>/zones.json)."),
-    method: str = typer.Option("yolo", help="Detector: 'yolo' (mole[detect]) or 'heuristic'."),
+    method: str = typer.Option(
+        "manicule", help="Detector: 'manicule' (default) or 'yolo' (both need mole[detect]), or "
+                         "'heuristic'. Giving --yolo-weights selects 'yolo'."),
     padding: int = typer.Option(16, help="Padding (px) around the detected text zone."),
     padding_frac: float = typer.Option(
         0.0, "--padding-frac",
@@ -71,12 +73,15 @@ def prep(
              "than --padding (0 = off). Use it when a corpus mixes resolutions: a fixed "
              "px margin that suits a 6000 px scan clips text off a 500 px one. ~0.02 "
              "recovers the text our fine-tuned zone detectors shave off the block edges."),
-    conf: float = typer.Option(0.25, help="YOLO confidence threshold."),
+    conf: float = typer.Option(0.25, help="Detector confidence threshold (manicule, yolo)."),
     yolo_weights: Optional[str] = typer.Option(
         None, "--yolo-weights",
         help="Local .pt for the YOLO detector — e.g. one fine-tuned on your own "
              "PAGE XML layout via scripts/train_zone_detector.py. Default: the "
              "off-the-shelf magistermilitum/YOLO_manuscripts weights."),
+    manicule_weights: Optional[Path] = typer.Option(
+        None, "--manicule-weights",
+        help="Local Manicule .pt instead of the cached download (also $MOLE_MANICULE_WEIGHTS)."),
     sample: Optional[int] = typer.Option(None, help="Process only a random N pages (quick QC)."),
     qc: Path = typer.Option(Path("outputs/prep_qc.html"), help="QC contact-sheet HTML path."),
     write_crops: Optional[Path] = typer.Option(None, help="Also materialise cropped images into this folder (opt-in)."),
@@ -170,6 +175,12 @@ def prep(
 
     try:
         det_kwargs = {}
+        if yolo_weights and method == "manicule":
+            method = "yolo"  # commands from before Manicule was the default
+        if method == "manicule":
+            det_kwargs["conf"] = conf
+            if manicule_weights:
+                det_kwargs["weights"] = manicule_weights
         if method == "yolo":
             det_kwargs["conf"] = conf
             if yolo_weights:
@@ -178,9 +189,12 @@ def prep(
                                         padding=padding, padding_frac=padding_frac,
                                         sample=sample, qc_html=qc,
                                         write_crops=write_crops, **det_kwargs)
+    except FileNotFoundError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
     except ImportError as e:
         console.print(f"[red]Missing dependency for method '{method}': {e}[/red]")
-        console.print("[yellow]For the YOLO detector: pip install 'mole[detect]'[/yellow]")
+        console.print("[yellow]For the Manicule and YOLO detectors: pip install 'mole[detect]'[/yellow]")
         raise typer.Exit(code=1)
 
     zpath = zones_out or (input_dir / "zones.json")

@@ -20,7 +20,7 @@ Training + embedding env (CPU works for prep/augview/embed; GPU for training):
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
-pip install 'mole[detect]'      # YOLO text-zone detector (ultralytics + HF hub)
+pip install 'mole[detect]'      # Manicule + YOLO text-zone detectors (ultralytics + HF hub)
 # On the CUDA server, install matching torch wheels — see README.
 ```
 
@@ -37,7 +37,7 @@ with model) into the dataset folder. No images are duplicated.
 
 ```bash
 mole prep data/samples                       # → data/samples/zones.json (+ QC)
-# options: --method yolo|heuristic  --padding 16  --conf 0.25  --sample N
+# options: --method manicule|yolo|heuristic  --padding 16  --conf 0.25  --sample N
 #          --padding-frac 0.05  (pad by a share of the SHORT side when that is
 #                                larger than --padding; for mixed-resolution corpora)
 #          --write-crops DIR   (opt-in: also materialise cropped images)
@@ -52,7 +52,22 @@ while a zone that clips text destroys writer signal nothing downstream can recov
 a corpus whose pages span 500–6600 px, prefer `--padding-frac`: matched for coverage,
 it over-crops the small pages far less than the equivalent absolute `--padding`.
 
-### Fine-tuned zone detectors
+### The default detector: Manicule
+
+Pierre Brochard's Manicule (YOLO26x-seg, CC0, https://zenodo.org/records/21243273),
+fine-tuned on 376 of our annotated pages (fragments, charters, codices). It outlines
+each text block separately, so columns stay apart in `detections` (label, score, box,
+outline); the page's `bbox` is their union. The weights (142 MB) are fetched on first
+use into `~/.cache/mole/manicule/`; use `$MOLE_MANICULE_WEIGHTS` or `--manicule-weights`
+for your own.
+
+On the 66 held-out pages, share of annotated blocks matched at IoU >= 0.8 (fragments,
+28 blocks / charters and codices, 63 blocks): published Manicule 64 % / 98 %, fine-tuned
+79 % / 95 %, with blocks outside the annotations (mostly rulers) down from 29 to 2.
+Known gaps: very faint or sideways strips, and two charters photographed on top of each
+other come out as one block.
+
+### Other fine-tuned zone detectors
 
 `scripts/ls_to_yolo.py` + `scripts/train_zone_obb.py` produce an OBB detector emitting
 a single `MainZone` class (the Label Studio class name), which is in `ZONE_FAMILIES`

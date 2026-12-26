@@ -4,10 +4,13 @@ Goal: given a page scan, find the bounding box of the MAIN handwritten text zone
 so it can be cropped out (dropping rulers, colour charts, hands, bindings,
 margins, running titles / marginalia).
 
-Pluggable ``TextZoneDetector`` interface with two backends:
+Pluggable ``TextZoneDetector`` interface with three backends:
 
+* ``ManiculeTextZoneDetector`` -- the default. Pierre Brochard's Manicule
+  (YOLO26x-seg, CC0, Zenodo 21243273) fine-tuned on our own fragments, charters
+  and codices. Draws one outline per text block; ~0.1 s/page on a GPU.
 * ``HeuristicTextZoneDetector`` -- classical CV (ink-density geometry). Fast,
-  CPU-only, deterministic, no heavy deps. The always-available default.
+  CPU-only, deterministic, no heavy deps.
 * ``YoloTextZoneDetector`` -- ``magistermilitum/YOLO_manuscripts`` (a
   manuscript-trained YOLOv11x-OBB, MIT). Semantic (knows Text vs Paratext vs
   Decoration), GPU-accelerated. Opt-in via the ``mole[detect]`` extra.
@@ -31,9 +34,16 @@ from typing import Protocol, runtime_checkable
 # family, so listing it cannot change what the hub weights select — whereas
 # leaving it out makes every locally fine-tuned checkpoint detect the zone
 # perfectly and then fall back to the whole page on every single image.
-ZONE_FAMILIES: tuple[str, ...] = ("Text", "MainZone")
+# "TextRegion" is the block class of Manicule.
+ZONE_FAMILIES: tuple[str, ...] = ("Text", "MainZone", "TextRegion")
 DEFAULT_YOLO_REPO = "magistermilitum/YOLO_manuscripts"
 DEFAULT_YOLO_WEIGHTS = "best.pt"
+DEFAULT_METHOD = "manicule"
+MANICULE_ENV = "MOLE_MANICULE_WEIGHTS"
+MANICULE_FILE = "manicule-mk2.pt"
+MANICULE_URL = ("https://github.com/mikekestemont/mole/releases/download/"
+                "manicule-mk2/manicule-mk2.pt")
+MANICULE_SHA256 = "6d92a3f500f083b738aa2e1c776ea22bbb8f959f82276dca2865f2b9c80c9c50"
 
 BBox = tuple[int, int, int, int]  # (x0, y0, x1, y1), axis-aligned, pixel coords
 
@@ -45,7 +55,7 @@ class Detection:
     bbox: BBox
     label: str
     score: float
-    polygon: list[tuple[float, float]] | None = None  # OBB corners, if available
+    polygon: list[tuple[float, float]] | None = None  # outline or OBB corners, if available
 
 
 @runtime_checkable
@@ -309,11 +319,138 @@ class YoloTextZoneDetector:
         return dets
 
 
-def get_detector(method: str = "yolo", **kwargs) -> TextZoneDetector:
-    """Factory: ``method`` in ``{"yolo", "heuristic"}``."""
+def manicule_weights_path(weights: str | Path | None = None, *, download: bool = True) -> Path:
+    """Local path of the Manicule weights, fetching them on first use.
+
+    Order: ``weights``, then ``$MOLE_MANICULE_WEIGHTS`` (both may be your own
+    fine-tune), then the cache (``~/.cache/mole/manicule/``). The cached file is
+    checked against :data:`MANICULE_SHA256`.
+    """
+    import os
+
+    from mole.prep.docres import _sha256
+
+    given = weights or os.environ.get(MANICULE_ENV)
+    if given:
+        path = Path(given).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Manicule weights not found at {path}")
+        return path
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    path = base / "mole" / "manicule" / MANICULE_FILE
+    if path.is_file():
+        if _sha256(path) != MANICULE_SHA256:
+            raise RuntimeError(f"Manicule weights at {path} fail the SHA-256 check "
+                               f"(expected {MANICULE_SHA256[:12]}…); delete the file to refetch")
+        return path
+    if not download:
+        raise FileNotFoundError(
+            f"Manicule weights not found at {path}. Point ${MANICULE_ENV} or "
+            f"--manicule-weights to a local copy.")
+    import urllib.request
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_suffix(".part")
+    print(f"[mole] manicule: fetching weights (142 MB) from {MANICULE_URL}")
+    urllib.request.urlretrieve(MANICULE_URL, part)  # noqa: S310 - fixed https URL
+    if _sha256(part) != MANICULE_SHA256:
+        part.unlink(missing_ok=True)
+        raise RuntimeError("downloaded Manicule weights fail the SHA-256 check; nothing kept")
+    part.replace(path)
+    return path
+
+
+def merge_block(masks, line_height: float):
+    """Outline (in mask pixels) of one text block: its region and line masks, closed.
+
+    Manicule labels each pixel once, so a TextRegion mask has holes where its lines
+    are; the block is the union of both, with the gaps between lines closed.
+    """
+    import cv2
+    import numpy as np
+
+    k = int(line_height * 1.5) | 1
+    m = np.pad(np.asarray(masks).any(0).astype(np.uint8), k)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))[k:-k, k:-k]
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    outline = max(contours, key=cv2.contourArea)[:, 0].astype(float)
+    return outline if len(outline) > 2 else None
+
+
+class ManiculeTextZoneDetector:
+    """Text blocks from the fine-tuned Manicule segmentation model.
+
+    Returns one ``TextRegion`` detection per block (column, charter, ...) with its
+    outline in ``polygon``; the lines are only used to complete the outline.
+    """
+
+    name = "manicule"
+
+    def __init__(self, weights: str | Path | None = None, conf: float = 0.25,
+                 device: str | None = None):
+        import os
+
+        os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+        path = manicule_weights_path(weights)
+        from ultralytics import YOLO
+
+        self.model = YOLO(str(path))
+        self.model_id = f"manicule:{path.name}"
+        self.conf = conf
+        self.device = device
+
+    def detect(self, image_path: str | Path) -> list[Detection]:
+        import numpy as np
+
+        from mole.data.patches import load_rgb
+
+        img = load_rgb(image_path)
+        r = self.model.predict(img, conf=self.conf, verbose=False, device=self.device)[0]
+        if r.masks is None:
+            return []
+        w, h = img.size
+        masks = r.masks.data.cpu().numpy() > 0.5
+        mh, mw = masks.shape[1:]
+        gain = min(mh / h, mw / w)  # page -> letterboxed mask pixels
+        left, top = (mw - w * gain) / 2, (mh - h * gain) / 2
+        names = [r.names[int(c)] for c in r.boxes.cls]
+        xywh, xyxy = r.boxes.xywh.cpu().numpy(), r.boxes.xyxy.cpu().numpy()
+        conf = r.boxes.conf.cpu().numpy()
+        lines = [i for i, n in enumerate(names) if n == "TextLine"]
+        regions = [i for i, n in enumerate(names) if n == "TextRegion"]
+
+        dets: list[Detection] = []
+        for i in regions or [None]:  # lines without any region: one block
+            if i is None:
+                own = lines
+            else:
+                x0, y0, x1, y1 = xyxy[i]
+                own = [j for j in lines if x0 <= xywh[j][0] <= x1 and y0 <= xywh[j][1] <= y1]
+            members = own + ([i] if i is not None else [])
+            if not members:
+                continue
+            height = float(np.median([xywh[j][3] for j in own])) * gain if own else 9 * gain
+            outline = merge_block(masks[members], height)
+            if outline is None:
+                continue
+            xs = np.clip((outline[:, 0] - left) / gain, 0, w)
+            ys = np.clip((outline[:, 1] - top) / gain, 0, h)
+            dets.append(Detection(
+                bbox=(int(xs.min()), int(ys.min()), int(np.ceil(xs.max())), int(np.ceil(ys.max()))),
+                label="TextRegion", score=float(conf[i] if i is not None else conf[own].mean()),
+                polygon=[(float(x), float(y)) for x, y in zip(xs, ys)]))
+        return dets
+
+
+def get_detector(method: str = DEFAULT_METHOD, **kwargs) -> TextZoneDetector:
+    """Factory: ``method`` in ``{"manicule", "yolo", "heuristic"}``."""
     method = method.lower()
+    if method == "manicule":
+        return ManiculeTextZoneDetector(**kwargs)
     if method == "yolo":
         return YoloTextZoneDetector(**kwargs)
     if method == "heuristic":
         return HeuristicTextZoneDetector(**kwargs)
-    raise ValueError(f"Unknown detector method {method!r}; choose 'yolo' or 'heuristic'.")
+    raise ValueError(f"Unknown detector method {method!r}; choose 'manicule', 'yolo' or 'heuristic'.")

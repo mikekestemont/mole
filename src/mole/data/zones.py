@@ -40,7 +40,7 @@ class ZoneEntry:
     bbox: BBox | None                 # None => detector found no zone (fell back)
     size: tuple[int, int]             # (width, height) of the source image
     fell_back: bool = False
-    detections: list[list] = field(default_factory=list)  # [label, score, x0,y0,x1,y1]
+    detections: list[list] = field(default_factory=list)  # [label, score, x0,y0,x1,y1(, outline)]
 
 
 @dataclass

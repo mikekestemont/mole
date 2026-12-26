@@ -33,9 +33,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Optional YOLO text-zone detector for `mole prep` (magistermilitum/YOLO_manuscripts,
-# a manuscript-trained YOLOv11x-OBB, MIT). One clean dependency, GPU-accelerated.
-detect = ["ultralytics>=8.3", "huggingface-hub>=0.24"]
+# Text-zone detectors for `mole prep`: the default Manicule (YOLO26x-seg, CC0; needs
+# ultralytics 8.4) and magistermilitum/YOLO_manuscripts (YOLOv11x-OBB, MIT).
+detect = ["ultralytics>=8.4", "huggingface-hub>=0.24"]
 # Parquet embedding output (optional; .npy always works without it).
 parquet = ["pyarrow>=15.0"]
 # UMAP projection for `mole viz` (optional; pca/tsne work without it).

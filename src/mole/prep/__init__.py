@@ -24,7 +24,8 @@ before Sauvola). That is the default for ``mole prep --binarize sauvola``.
 from __future__ import annotations
 
 from mole.prep.detect import (Detection, HeuristicTextZoneDetector,
-                              TextZoneDetector, YoloTextZoneDetector, get_detector)
+                              ManiculeTextZoneDetector, TextZoneDetector, YoloTextZoneDetector,
+                              get_detector)
 from mole.prep.run import PrepRecord, prep_folder, qc_from_zones
 from mole.prep.scale import (CorpusScale, ModuleEstimate, PageScaler, ScaleManifest,
                              corpus_target, estimate_module, measure_corpus, resample,
@@ -33,7 +34,7 @@ from mole.prep.stretch import bbox_mask, stretch_gray
 
 __all__ = [
     "Detection", "TextZoneDetector", "HeuristicTextZoneDetector",
-    "YoloTextZoneDetector", "get_detector", "PrepRecord", "prep_folder",
+    "ManiculeTextZoneDetector", "YoloTextZoneDetector", "get_detector", "PrepRecord", "prep_folder",
     "qc_from_zones", "CorpusScale", "ModuleEstimate", "PageScaler", "ScaleManifest",
     "corpus_target", "estimate_module", "measure_corpus", "resample", "scale_factor",
     "script_module", "bbox_mask", "stretch_gray",

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from mole.data.datasets import IMAGE_EXTENSIONS
 from mole.data.zones import ZONES_FILENAME, ZoneEntry, ZoneManifest, save_zones
-from mole.prep.detect import (Detection, TextZoneDetector, get_detector,
+from mole.prep.detect import (DEFAULT_METHOD, Detection, TextZoneDetector, get_detector,
                               main_text_zone, ZONE_FAMILIES)
 from mole.progress import track
 
@@ -42,7 +42,7 @@ def _list_images(folder: Path) -> list[Path]:
 
 
 def prep_folder(input_dir: str | Path, zones_out: str | Path | None = None,
-                method: str = "yolo", padding: int = 16, padding_frac: float = 0.0,
+                method: str = DEFAULT_METHOD, padding: int = 16, padding_frac: float = 0.0,
                 conf: float = 0.25,
                 sample: int | None = None, zone_families: tuple[str, ...] = ZONE_FAMILIES,
                 qc_html: str | Path | None = None, write_crops: str | Path | None = None,
@@ -61,7 +61,7 @@ def prep_folder(input_dir: str | Path, zones_out: str | Path | None = None,
     write_crops:
         If given, also materialise cropped images into this folder (opt-in).
     method:
-        ``"yolo"`` (default) or ``"heuristic"``. Ignored if ``detector`` is given.
+        ``"manicule"`` (default), ``"yolo"`` or ``"heuristic"``. Ignored if ``detector`` is given.
 
     Returns ``(manifest, records)``; ``records`` drive the QC sheet.
     """
@@ -99,7 +99,9 @@ def prep_folder(input_dir: str | Path, zones_out: str | Path | None = None,
                                   zone=zone, fell_back=fell_back, crop_path=crop_path))
         entries[f.name] = ZoneEntry(
             bbox=zone, size=img.size, fell_back=fell_back,
-            detections=[[d.label, round(d.score, 3), *map(int, d.bbox)] for d in dets],
+            detections=[[d.label, round(d.score, 3), *map(int, d.bbox)]
+                        + ([[[int(x), int(y)] for x, y in d.polygon]] if d.polygon else [])
+                        for d in dets],
         )
 
     manifest = ZoneManifest(
@@ -129,8 +131,7 @@ def qc_from_zones(input_dir: str | Path, zones_out: str | Path | None = None,
 
     Fast: reuses stored coordinates + detections, so it runs the detector NOT at
     all — no GPU, no ``mole[detect]`` needed. Use this to re-view prep results, or
-    after hand-editing the manifest. (OBB rotation is not restored — overlay boxes
-    are axis-aligned in reuse mode.)
+    after hand-editing the manifest. Outlines are restored when the manifest has them.
     """
     from mole.data.patches import load_rgb
     from mole.data.zones import find_zones, load_zones
@@ -151,7 +152,8 @@ def qc_from_zones(input_dir: str | Path, zones_out: str | Path | None = None,
         img_path = input_dir / name
         if not img_path.is_file():
             continue
-        dets = [Detection(bbox=tuple(d[2:6]), label=d[0], score=float(d[1]))
+        dets = [Detection(bbox=tuple(d[2:6]), label=d[0], score=float(d[1]),
+                          polygon=[tuple(p) for p in d[6]] if len(d) > 6 else None)
                 for d in entry.detections]
         crop_path = None
         if crops_dir:
