@@ -26,6 +26,10 @@ would have at the original resolution.
 warped along its text lines before it is resampled and thresholded, so its pixels are
 still thresholded only once. How bent each page was goes to ``<out_dir>/flatten.csv``.
 
+``mask_background`` paints over whatever is not parchment before anything else happens and
+keeps only the text blocks afterwards (:mod:`mole.prep.parchment`), for fragments on a
+mount; see ``<out_dir>/mask.csv``.
+
 ``method="docres"`` thresholds the same grey page with DocRes instead
 (:mod:`mole.prep.docres`), a learned binarizer that removes parchment grain, stains
 and dark edges that Sauvola keeps. It can also drop most of the ink on pale or
@@ -50,6 +54,7 @@ METHODS = ("sauvola", "docres")
 DOCRES_MIN_INK = 0.3  # keep Sauvola where DocRes retains less than this share of its ink
 BINARIZE_LOG = "binarize.csv"
 FLATTEN_LOG = "flatten.csv"
+MASK_LOG = "mask.csv"
 QC_MAX_ROWS = 40      # a full-run QC sheet shows at most this many evenly-spaced rows
 
 
@@ -235,7 +240,7 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
                     window: int = 25, k: float = 0.2, max_side: int | None = None,
                     sample: int | None = None, qc_html: str | Path | None = None,
                     normalize_scale: str = "none", target_module: float | None = None,
-                    flatten: bool = False,
+                    flatten: bool = False, mask_background: bool = False,
                     scale_sample: int | None = None, stretch: bool = True,
                     docres_min_ink: float = DOCRES_MIN_INK,
                     docres_weights: str | Path | None = None):
@@ -257,6 +262,10 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
 
     ``flatten`` warps each page so that its text lines run level (needs the Manicule
     detector); pages without usable lines stay as they are.
+
+    ``mask_background`` keeps only the writing on parchment: mount, torn edges, holes and
+    the space between columns become background. Text blocks come from ``zones.json`` when
+    it has outlines, else they are detected. Pages without a text block stay as they are.
 
     ``method="docres"`` binarizes the final grey page (after any resampling) with
     DocRes, keeping the Sauvola bitmap where DocRes retains less than
@@ -299,6 +308,7 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         print(f"[mole] scale: normalizing to a {target:.1f}px script module ({target_source})")
     zpath = find_zones(input_dir)
     zones = load_zones(zpath) if zpath else None
+    masker = _Masker(zones) if mask_background else None
     docres = None
     if method == "docres":
         from mole.prep.docres import DocResBinarizer
@@ -322,11 +332,19 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         capped = downscale_max_side(orig, max_side)
         zone = _scale.zone_for(zones, p.name, capped.size)
         mask = bbox_mask(capped.size[::-1], zone) if stretch else None
+        clean = masker(p, capped, orig.size) if masker else None
+        keep = None
+        if clean is not None:
+            capped, keep, mask = clean.image, clean.keep, clean.keep
+            zone = _box(keep) or zone
         binary = binarize_image(capped, window=window, k=k,
                                 stretch=stretch, stretch_mask=mask)
         final_img, final_mask = capped, mask
         rec = {"src": p, "dst": out_dir / f"{p.stem}.png", "orig_size": orig.size,
                "final_size": binary.size, "stretched": bool(stretch)}
+        if keep is not None:
+            binary = _blank(binary, keep)
+            rec.update(parchment=clean.parchment is not None, text_on_parchment=clean.kept)
         flat, valid = (_flatten(capped, binary) if flatten else None), None
         if flat is not None:
             final_img = flat.image
@@ -350,6 +368,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
             if flat is not None:
                 valid = trusted(flat.valid, final_img.size)
                 binary = _blank(binary, valid)
+            if keep is not None:
+                binary = _blank(binary, final_mask)
         rec["final_size"] = binary.size
         if normalizing:
             out_est = est
@@ -371,6 +391,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
                                         stretch=stretch, min_ink=docres_min_ink)
             if valid is not None:
                 binary = _blank(binary, valid)
+            if keep is not None:
+                binary = _blank(binary, final_mask)
         if not preview:
             binary.save(rec["dst"])
         if qc_html and i in qc_rows:            # retain images only for QC-shown rows
@@ -383,6 +405,8 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
             _write_binarize_log(out_dir / BINARIZE_LOG, records)
         if flatten:
             _write_flatten_log(out_dir / FLATTEN_LOG, records)
+        if mask_background:
+            _write_mask_log(out_dir / MASK_LOG, records)
         if normalizing:
             manifest.meta = _scale.scale_meta(
                 target, normalize_scale, target_source,
@@ -398,6 +422,46 @@ def binarize_folder(input_dir: str | Path, out_dir: str | Path, *, method: str =
         r.pop("orig", None)
         r.pop("binary", None)
     return records
+
+
+class _Masker:
+    """Cleans pages for ``mask_background``: finds the text blocks, then the parchment."""
+
+    def __init__(self, zones):
+        from mole.prep.parchment import ParchmentFinder
+
+        self.zones, self.finder, self.detector = zones, ParchmentFinder(), None
+
+    def outlines(self, path: Path, size: tuple[int, int], orig: tuple[int, int]):
+        entry = self.zones.images.get(path.name) if self.zones else None
+        found = [d[6] for d in entry.detections if len(d) > 6] if entry else []
+        if found:
+            orig = tuple(entry.size)
+        else:
+            if self.detector is None:
+                from mole.prep.detect import ManiculeTextZoneDetector
+                self.detector = ManiculeTextZoneDetector()
+            found = [d.polygon for d in self.detector.detect(path) if d.polygon]
+        sx, sy = size[0] / orig[0], size[1] / orig[1]
+        return [[(x * sx, y * sy) for x, y in o] for o in found]
+
+    def __call__(self, path: Path, page, orig: tuple[int, int]):
+        from mole.prep.parchment import clean_page
+
+        return clean_page(page, self.outlines(path, page.size, orig), self.finder)
+
+
+def _write_mask_log(path: Path, records: list[dict]) -> None:
+    """Per page: was text found, was parchment found, how much of the text area lies on it."""
+    import csv
+
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["filename", "text_found", "mount_painted", "text_on_parchment"])
+        for r in records:
+            done = "parchment" in r
+            w.writerow([r["dst"].name, int(done), int(r.get("parchment", False)),
+                        round(r["text_on_parchment"], 3) if done else ""])
 
 
 def _flatten(page, binary):

@@ -130,6 +130,11 @@ def prep(
         help="With --binarize, warp every page so that its text lines run level (on by "
              "default). Columns of pixels only move up or down; pages without usable lines "
              "stay as they are. Needs mole[detect]."),
+    mask_background: bool = typer.Option(
+        False, "--mask-background/--keep-background",
+        help="With --binarize, keep only the writing on parchment: the mount of a fragment, "
+             "its torn edges and holes, and the space between columns turn white. Uses SAM 2.1 "
+             "(449 MB, fetched once; $MOLE_SAM_WEIGHTS for a local copy). Needs mole[detect]."),
 ) -> None:
     """Detect the main handwritten text zone of each page and store coordinates.
 
@@ -145,7 +150,8 @@ def prep(
     The script scale is equalised across pages too (--normalize-scale none to keep the
     original scale, e.g. for a model or codebook made at that scale); the per-page
     factors land in <out>/scale.json and in the QC sheet. And each page is flattened
-    along its text lines (--no-flatten to skip); see <out>/flatten.csv.
+    along its text lines (--no-flatten to skip); see <out>/flatten.csv. For fragments on a
+    mount, add --mask-background.
     """
     if binarize != "none":
         from mole.prep.binarize import binarize_folder
@@ -161,7 +167,7 @@ def prep(
                                    k=sauvola_k, max_side=max_side or None, sample=sample,
                                    qc_html=qc, normalize_scale=normalize_scale,
                                    target_module=target_module or None, stretch=stretch,
-                                   flatten=flatten,
+                                   flatten=flatten, mask_background=mask_background,
                                    docres_min_ink=docres_min_ink, docres_weights=docres_weights)
         except ImportError as e:
             console.print(str(e), style="red", markup=False)
@@ -177,6 +183,10 @@ def prep(
                 level = sum(1 for r in recs if "bend_before" in r)
                 console.print(f"[green]✓ flattened {level} of {len(recs)} pages → "
                               f"{out_dir}/flatten.csv[/green]")
+            if mask_background:
+                done = sum(1 for r in recs if r.get("parchment"))
+                console.print(f"[green]✓ background masked on {done} of {len(recs)} pages → "
+                              f"{out_dir}/mask.csv[/green]")
             if normalize_scale != "none":
                 console.print(f"[green]✓ scale factors → {out_dir}/scale.json[/green]")
             if binarize == "docres":
